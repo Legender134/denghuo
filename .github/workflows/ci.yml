@@ -1,4 +1,4 @@
-name: Windows tests
+name: Windows and POSIX tests
 
 on:
   push:
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -40,28 +40,24 @@ jobs:
           package-manager-cache: false
       - name: Python regression tests
         run: python -m unittest discover -s tests -v
-      - name: Frontend component checks
+      - name: Compile native overlay (C# 4)
         run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          node tools/verify_frontend.js
-          node tools/verify_updates.js
-          node tools/verify_references.js
-          node tests/verify_data_workflows.js
-          node tools/verify_web_exit_receipt.js
-          node tools/verify_workspace_concurrency.js
-          node tools/verify_alchemy_workflow.js
-          node tools/verify_backup_recovery.js
-          node tools/verify_saved_plan_contracts.js
-          node tools/verify_healing_workflow.js
-          node tools/verify_global_progress.js
-          node tools/verify_global_history_maintenance.js
-          node tools/verify_equipment_context.js
-          node tools/verify_library_recovery.js
-          node tools/verify_snapshot_refresh.js
-          node tools/verify_public_skills.js
-          node tools/verify_scouting.js
-          node tools/verify_floor_guide.js
-          node tools/verify_forecast.js
+          $framework = 'C:\Windows\Microsoft.NET\Framework64\v4.0.30319'
+          $output = Join-Path ([IO.Path]::GetTempPath()) ("denghuo-{0}.exe" -f [guid]::NewGuid())
+          $sources = (Get-ChildItem -Path native -Filter '*.cs' -File | Sort-Object Name).FullName
+          try {
+            & "$framework\csc.exe" /nologo /target:winexe /langversion:4 /warn:4 /warnaserror+ "/out:$output" `
+              /reference:System.Web.Extensions.dll /reference:System.Xaml.dll `
+              "/reference:$framework\WPF\WindowsBase.dll" "/reference:$framework\WPF\PresentationCore.dll" `
+              "/reference:$framework\WPF\PresentationFramework.dll" /win32manifest:native/NativeCompanion.manifest `
+              /resource:native/NativeTheme.xaml,Denghuo.Theme.xaml /resource:data/lamp.ico,Denghuo.Lamp.ico $sources
+            if ($LASTEXITCODE -ne 0) { throw "csc exited with $LASTEXITCODE" }
+            [Reflection.AssemblyName]::GetAssemblyName($output).FullName
+          } finally {
+            if (Test-Path -LiteralPath $output) { Remove-Item -LiteralPath $output }
+          }
+      - name: Frontend component checks
+        run: python tools/run_js_verifiers.py
       - name: Build source archive
         if: matrix.python == '3.13'
         run: python tools/build_release.py
@@ -70,3 +66,31 @@ jobs:
         run: |
           $sourceVersion = python -c "from companion import __version__; print(__version__)"
           python tools/verify_release.py "dist/denghuo-$sourceVersion.zip"
+
+  posix-crash-recovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Run all five SIGKILL recovery cases
+        run: |
+          python - <<'PY'
+          import unittest
+          from tests.test_global_history_maintenance import GlobalHistoryMaintenanceTests
+
+          cases = (
+              "test_sigkill_after_first_exchange_can_continue_and_archive_remains_usable",
+              "test_sigkill_after_second_exchange_can_cancel_without_replacing_game_files",
+              "test_sigkill_between_terminal_receipt_and_pointer_stays_discoverable",
+              "test_interruption_source_change_requires_new_preview_and_safe_cancel",
+              "test_external_new_history_bytes_reject_both_directions_and_empty_source_stays_pending",
+          )
+          suite = unittest.TestSuite(GlobalHistoryMaintenanceTests(name) for name in cases)
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          raise SystemExit(not (result.wasSuccessful() and result.testsRun == len(cases) and not result.skipped))
+          PY

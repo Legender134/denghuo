@@ -8,18 +8,21 @@ from __future__ import annotations
 
 import argparse
 import ast
+from contextlib import ExitStack
 import hashlib
 import io
 import json
 from pathlib import Path
 import re
 import struct
+import sys
+import tempfile
 import zlib
 
-from PIL import Image
-
 ROOT = Path(__file__).resolve().parents[1]
-COMMIT = '57a4e06a4caf162446d1c28caa7983f0493fecf0'
+sys.path.insert(0, str(ROOT))
+from tools.publish_generation import publish_generation
+from tools.build_numeric_rules import COMMIT, VERSION
 PREFIX = 'com.shatteredpixel.shatteredpixeldungeon.'
 JAVA = 'core/src/main/java/com/shatteredpixel/shatteredpixeldungeon/'
 ASSETS = 'core/src/main/assets/'
@@ -100,14 +103,22 @@ def png_bytes(bitmap):
             +chunk(b'IDAT', bytes(compressed))+chunk(b'IEND', b''))
 
 
-def build(upstream, output, data_root=ROOT / 'data'):
+def render(upstream, output, data_root):
+    from PIL import Image
+
     catalog = json.loads((data_root / 'catalog.json').read_text(encoding='utf-8'))
     index = json.loads((data_root / 'numeric_rules.json').read_text(encoding='utf-8'))
     monsters = json.loads((data_root / 'monster_reference.json').read_text(encoding='utf-8'))
-    if any(document['commit'] != COMMIT for document in (catalog, index, monsters)):
+    if any((document['commit'], document['version']) != (COMMIT, VERSION) for document in (catalog, index, monsters)):
         raise ValueError('Reference inputs must use the pinned game commit')
     classes = index['classes']
     expected = {row['path']: row['sha256'] for row in index['coverage']['files']}
+    if (index['entry_coverage']['total'] != len(catalog['entries'])
+            or set(catalog['enemy_ids']) != monsters['monsters'].keys()
+            or any(expected.get(p) != digest for p, digest in monsters['verified_source_files'].items())):
+        raise ValueError('Reference inputs disagree on catalog coverage or source hashes')
+    reviewed = data_root / 'reference_images.json'
+    previous = json.loads(reviewed.read_bytes())['entries'] if reviewed.is_file() else {}
     sources, texts, images = {}, {}, {}
 
     def read(path):
@@ -284,12 +295,21 @@ def build(upstream, output, data_root=ROOT / 'data'):
         bbox = crop.getchannel('A').getbbox()
         if bbox is None: raise ValueError('Empty official frame: '+key)
         # Keep the complete declared frame; trimming must not shift the sprite.
-        filename = re.sub(r'[^a-zA-Z0-9_.-]', '-', key)+'.png'
         raw = png_bytes(crop)
+        digest = hashlib.sha256(raw).hexdigest()
+        old = previous.get(key, {})
+        if old.get('sha256') == digest:
+            url = old['url']
+            if not re.fullmatch(r'/reference-images/[A-Za-z0-9_.-]+\.png', url):
+                raise ValueError('Invalid reviewed artwork URL: '+url)
+            filename = url.rsplit('/', 1)[1]
+        else:
+            # Existing readers can keep using the old manifest across publication.
+            filename = re.sub(r'[^a-zA-Z0-9_.-]', '-', key)+'.'+digest+'.png'
         (output / filename).write_bytes(raw)
         suffix = '（游戏官方效果图标）' if mapping['kind'] == 'identity-icon' else '（游戏原始图像）'
         entries[key] = {'url': '/reference-images/'+filename, 'name': name, 'alt': name+suffix,
-                        'width': crop.width, 'height': crop.height, 'sha256': hashlib.sha256(raw).hexdigest(),
+                        'width': crop.width, 'height': crop.height, 'sha256': digest,
                         'alpha_bbox': list(bbox), 'kind': mapping['kind'], 'source': mapping}
 
     selected = {row['id']: row for row in catalog['entries'] if row['id'].startswith(('items.', 'actors.mobs.', 'plants.')) or row['id'] in monsters['monsters']}
@@ -334,15 +354,61 @@ def build(upstream, output, data_root=ROOT / 'data'):
     return manifest
 
 
+def validate_images(manifest, staged, output):
+    coverage = manifest['coverage']
+    if (manifest['commit'] != COMMIT or not manifest['entries']
+            or len(manifest['unmapped']) != coverage['unmapped']
+            or coverage['mapped'] + coverage['unmapped'] != coverage['selected']
+            or len(manifest['entries']) != coverage['mapped'] + coverage['placeholders'] + coverage['public_appearances']):
+        raise ValueError('Incomplete staged artwork coverage')
+    names = set()
+    for row in manifest['entries'].values():
+        match = re.fullmatch(r'/reference-images/([A-Za-z0-9_.-]+\.png)', row['url'])
+        if not match:
+            raise ValueError('Invalid staged artwork URL')
+        name = match[1]
+        names.add(name)
+        if hashlib.sha256((staged / name).read_bytes()).hexdigest() != row['sha256']:
+            raise ValueError('Staged artwork digest mismatch: '+name)
+        existing = output / name
+        if existing.exists() and hashlib.sha256(existing.read_bytes()).hexdigest() != row['sha256']:
+            raise ValueError('Published artwork URL has different bytes: '+name)
+    if names != {path.name for path in staged.iterdir()}:
+        raise ValueError('Staged artwork inventory mismatch')
+
+
+def build(upstream, output, data_root=ROOT / 'data', *, manifest_path=None):
+    output = Path(output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with ExitStack() as stack:
+        stage = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='.art-build-', dir=output.parent)))
+        staged = stage / 'images'
+        manifest = render(upstream, staged, data_root)
+        pending = stage / 'reference_images.json'
+        extra = None
+        if manifest_path is not None:
+            manifest_path = Path(manifest_path).resolve()
+            manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            if stage.stat().st_dev != manifest_path.parent.stat().st_dev:
+                folder = stack.enter_context(tempfile.TemporaryDirectory(prefix='.art-index-', dir=manifest_path.parent))
+                pending = Path(folder) / manifest_path.name
+            extra = (pending, manifest_path)
+        raw = (json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':'))+'\n').encode('utf-8')
+        pending.write_bytes(raw)
+        if pending.read_bytes() != raw:
+            raise ValueError('Staged artwork manifest digest mismatch')
+        validate_images(manifest, staged, output)
+        publish_generation(staged, output, extra)
+        return manifest
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--output', type=Path, default=ROOT / 'web/reference-images')
     parser.add_argument('--manifest', type=Path, default=ROOT / 'data/reference_images.json')
     args = parser.parse_args()
-    manifest = build(args.upstream.resolve(), args.output)
-    args.manifest.parent.mkdir(parents=True, exist_ok=True)
-    args.manifest.write_text(json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':'))+'\n', encoding='utf-8', newline='\n')
+    manifest = build(args.upstream.resolve(), args.output, manifest_path=args.manifest)
     print(json.dumps(manifest['coverage'], ensure_ascii=False, sort_keys=True))
 
 

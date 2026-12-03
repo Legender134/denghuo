@@ -31,7 +31,7 @@ def simple_methods(text):
 
 def enrich(entries, src, messages, tiers):
     sources = {}
-    for path in sorted(src.rglob("*.java")):
+    for path in sorted(src.rglob("*.java"), key=lambda p: p.as_posix()):
         relative = path.relative_to(src).as_posix()
         key = relative[:-5].replace("/", ".").lower()
         text = stripped(path.read_text(encoding="utf-8"))

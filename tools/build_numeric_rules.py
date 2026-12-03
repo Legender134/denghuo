@@ -235,7 +235,7 @@ def build(upstream=UPSTREAM):
              (upstream / "SPD-classes/src/main/java/com/watabou", "engine")]
     classes, files = {}, []
     for root, _ in roots:
-        for path in sorted(root.rglob("*.java")):
+        for path in sorted(root.rglob("*.java"), key=Path.as_posix):
             text = path.read_text(encoding="utf-8")
             parsed, coverage = parse_file(text, path.relative_to(upstream).as_posix(), path.relative_to(root).as_posix())
             files.append(coverage)

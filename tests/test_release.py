@@ -15,7 +15,7 @@ from tools.build_release import FILES, build_release
 class ReleaseTests(unittest.TestCase):
     def test_source_archive_contains_the_complete_regression_suite(self):
         tests = Path(__file__).resolve().parent
-        expected = {'tests/' + path.name for pattern in ('test_*.py', 'verify_*.js')
+        expected = {'tests/' + path.name for pattern in ('__init__.py', 'test_*.py', 'verify_*.js')
                     for path in tests.glob(pattern)}
         self.assertEqual({name for name in FILES if name.startswith('tests/')}, expected)
 
@@ -28,6 +28,7 @@ class ReleaseTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(("controlled release file " + name).encode("utf-8"))
             (root / "tools/build_release.py").write_bytes(script.read_bytes())
+            (root / "tools/manifest.py").write_bytes(script.with_name("manifest.py").read_bytes())
             # The build allowlist now reads the reviewed sprite manifest. Keep
             # its real URL list while the rest of this encoding fixture stays synthetic.
             (root / "data/reference_images.json").write_bytes(

@@ -8,7 +8,7 @@
 python -m venv .venv
 .venv/Scripts/python.exe -m pip install -r requirements-desktop.txt
 .venv/Scripts/python.exe -m unittest discover -s tests -v
-node tools/verify_frontend.js
+python tools/run_js_verifiers.py
 ```
 
 无需 npm 安装、Java 编译器或修改游戏。仅使用现有 `data/` 开发时，可跳过游戏源码和资料生成步骤。
@@ -37,14 +37,16 @@ git -C .research/player-upstream-4.0.2 status --porcelain
 ```powershell
 .venv/Scripts/python.exe tools/build_catalog.py
 .venv/Scripts/python.exe tools/verify_rules.py
-git diff --stat -- data/catalog.json data/numeric_rules.json data/monster_reference.json
+git diff --stat -- data/catalog.json data/numeric_rules.json data/monster_reference.json data/forecast_items.json
 .venv/Scripts/python.exe -m unittest discover -s tests -v
-node tools/verify_frontend.js
+python tools/run_js_verifiers.py
 ```
 
 `build_catalog.py` 同时生成中文目录、配方元数据、规则索引与怪物资料。`build_monster_reference.py` 从同一固定源码和规则索引生成 `data/monster_reference.json`，校验所用原始文件的内容哈希，以官方 Bestiary 的五个敌人分类核对覆盖，并保留数值不同的召唤体及宝库变体。不能直接求值的条件规则使用经过核对的正常状态分支；未覆盖的表达式会停止生成，不填入猜测值。独立核对会检查源码提交、文件、内容哈希和字面量覆盖，把证据写入 `.local/`。未修改生成器且使用固定源码时，资料应无差异；有差异先检查版本、源码与换行，不直接接受批量数据变化。
 
 参数化计算在 `companion/values*.py` 和 `game_math.py`；修改索引不会自动实现新计算。更新游戏版本要同时核对固定提交、元数据、兼容判断、计算逻辑及测试。
+
+目录构建还会从已校验的种子引擎源码表重建 `forecast_items.json`。四份 JSON 在同卷暂存并核对后整代提交。Windows 构建目录需要支持事务的 NTFS，Linux 和 macOS 需要支持原子目录交换的文件系统。可通过 `--output` 指定候选目录。图片重建会保留内容未变的 URL，为变化的像素分配带摘要的 URL，旧清单在切换时仍能读取对应图片。
 
 ## 官方精灵图
 
@@ -67,7 +69,7 @@ $sourceVersion = .venv/Scripts/python.exe -c "from companion import __version__;
 .venv/Scripts/python.exe tools/verify_release.py "dist/denghuo-$sourceVersion.zip"
 ```
 
-源码包只使用 `tools/build_release.py` 的 `FILES` 白名单，附清单与 SHA-256。验证会完整解压、运行测试、核对哈希，检查 HTTP 启动/停止、中文和空格路径以及可重复生成。新增必需文件要同步白名单，不递归打包工作区。
+源码包使用 `tools/manifest.py` 的 `FILES` 白名单，附清单与 SHA-256。新增运行资产或验证脚本时更新该清单。`tools/build_release.py --output <目录>` 可指定 ZIP 的输出目录。验收在系统临时目录完整解压，检查文档图片、测试、HTTP 启停、中文空格路径和逐字节重建。
 
 ## 原生窗口构建输入
 
@@ -104,11 +106,13 @@ $gameSourceArchive = Join-Path (Get-Location) '.local/Shattered-Pixel-Dungeon-4.
 git -C .research/player-upstream-4.0.2 archive --format=zip --output="$gameSourceArchive" 57a4e06a4caf162446d1c28caa7983f0493fecf0
 $pythonRoot = .venv/Scripts/python.exe -c "import sys; print(sys.base_prefix)"
 $innoDirectory = 'C:/Program Files (x86)/Inno Setup 7'
-.venv/Scripts/python.exe tools/package_desktop.py "$application" --python-root "$pythonRoot" --build-env .venv --inno "$innoDirectory"
+.venv/Scripts/python.exe tools/package_desktop.py "$application" --python-root "$pythonRoot" --build-env .venv --inno "$innoDirectory" --hashes "$dependencyHashes"
 .venv/Scripts/python.exe tools/build_installer.py "$application" --compiler "$innoDirectory/ISCC.exe"
 ```
 
-打包脚本复制依赖原始许可，下载未修改的 pystray 对应源码及 Tcl/OpenSSL 许可，纳入本项目源码包和固定游戏源码，再生成含逐文件清单的免安装 ZIP。先打包后制作安装包，保证两者均含许可与对应源码。下载需要访问官方 GitHub 域名；失败时检查网络，不关闭证书验证。
+将 `$dependencyHashes` 设为可信发行输入清单的路径。JSON 对象以 `Tcl-license.terms`、`OpenSSL-LICENSE.txt` 和 `pystray-0.19.5-source.tar.gz` 为键，值为各自的 64 位十六进制 SHA-256。打包脚本核验下载与缓存，再将许可、对应源码和固定游戏源码纳入免安装 ZIP。先打包后制作安装包，两者都会包含许可与对应源码。
+
+使用外部嵌入式 Python ZIP 或 wheel 准备构建环境时，先执行 `python tools/package_desktop.py fetch-dependency <URL> <缓存文件> --sha256 <预期摘要>`，再解压或安装。已有缓存可离线校验，摘要不一致时命令以非零状态退出。
 
 默认输出在 `dist/`：`灯火免安装-版本.zip`、`灯火安装-版本.exe`。GitHub 附件可改名为 `denghuo-portable-版本.zip`、`denghuo-setup-版本.exe`，校验列表使用实际下载文件名。每次发行使用新版本与标签，不覆盖已发布包或重写旧标签。
 

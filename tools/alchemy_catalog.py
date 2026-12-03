@@ -10,7 +10,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from companion.alchemy import COMMIT, VERSION, SOURCE, JAVA_ROOT, POTIONS, SCROLLS, definitions, item_id
 from companion.alchemy_flow import BOMBS, DEFAULT_POTION_WEIGHTS, DYNAMIC, SEED_POTIONS, TRINKETS, WAND_TYPES, DART_TYPES
-from build_numeric_rules import mask_java
+from tools.build_numeric_rules import mask_java
 
 
 def class_body(text, name):

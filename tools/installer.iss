@@ -4,14 +4,18 @@
 #ifndef OutputDir
   #error OutputDir is required
 #endif
-#ifndef AppVersion
-  #define AppVersion "0.7.0"
+#ifndef MyAppVersion
+  #ifdef AppVersion
+    #define MyAppVersion AppVersion
+  #else
+    #define MyAppVersion "0.7.8"
+  #endif
 #endif
 
 [Setup]
 AppId=Denghuo.PixelDungeon.Companion
 AppName=灯火 · 破碎的像素地牢助手
-AppVersion={#AppVersion}
+AppVersion={#MyAppVersion}
 AppPublisher=灯火
 DefaultDirName={localappdata}\Programs\Denghuo
 DefaultGroupName=灯火
@@ -20,7 +24,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 OutputDir={#OutputDir}
-OutputBaseFilename=灯火安装-{#AppVersion}
+OutputBaseFilename=灯火安装-{#MyAppVersion}
 SetupIconFile=..\data\lamp.ico
 UninstallDisplayIcon={app}\灯火.exe
 LicenseFile=..\LICENSE.txt

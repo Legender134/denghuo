@@ -16,4 +16,4 @@ if __name__=='__main__':
     app=args.application.resolve()
     if not (app/'灯火.exe').is_file():raise SystemExit('Missing frozen application')
     subprocess.run([str(args.compiler),'/DAppDir='+str(app),'/DOutputDir='+str(ROOT/'dist'),
-                    '/DAppVersion='+__version__,str(ROOT/'tools/installer.iss')],check=True,cwd=ROOT)
+                    '/DMyAppVersion='+__version__,str(ROOT/'tools/installer.iss')],check=True,cwd=ROOT)
