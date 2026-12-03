@@ -110,11 +110,9 @@ def details(manager, identity, current_root):
         reference = resolve_library(manager, identity, current_root)
         view = flows.storage_inventory(manager, reference)
         records = view['groups'][0]['rows']
-        latest = {}
+        ranks = flows.slot_recency(records)
         for row in records:
-            latest[row['slot']] = max(latest.get(row['slot'], 0), row['last_seen'])
-        for row in records:
-            if row['last_seen'] == latest[row['slot']]:
+            if ranks[row['slot'], row['id']] == 1:
                 row.update(protected=True, reason=row['reason'] if row['protected'] else '每槽位最新记录始终保留')
         return {**view, 'library_id': identity, 'game_operations_available': False}
 
@@ -179,7 +177,7 @@ def operate(manager, identity, current_root, action, payload):
                 if payload.get('confirmed') is not True:
                     raise ValueError('请先核对并明确确认重新加入这份保留备份')
                 manager.import_archive(reference, retained_raw, retained=retained_metadata)
-                manager._storage_cache = None
+                manager.invalidate_storage_cache()
                 manager.notice = '已将保留副本重新加入所选备份库；保留原件仍在，尚未恢复游戏。'
                 result = {'ok': True, 'file': payload['file'], 'restored': False, 'message': manager.notice}
             return {**result, 'library_id': identity}

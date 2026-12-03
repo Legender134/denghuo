@@ -49,7 +49,9 @@ def steam_rankings():
 
 class GlobalProgressTests(unittest.TestCase):
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp(prefix='denghuo-global-progress-'))
+        temporary = tempfile.TemporaryDirectory(prefix='denghuo-global-progress-')
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
         self.source = self.session('source')
         self.target = self.session('target')
         self.originals = {'badges.dat': badges(), 'rankings.dat': rankings()}

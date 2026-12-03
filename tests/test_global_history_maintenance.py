@@ -11,10 +11,6 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-_profile = tempfile.TemporaryDirectory(prefix='lamp-history-maintenance-profile-')
-os.environ['APPDATA'] = str(Path(_profile.name)/'roaming')
-os.environ['LOCALAPPDATA'] = str(Path(_profile.name)/'local')
-
 from companion.backups import BackupManager
 from companion import global_history as history, global_history_maintenance as maintenance, global_progress as files
 
@@ -53,6 +49,9 @@ class GlobalHistoryMaintenanceTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(prefix='lamp-history-maintenance-')
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
+        profile = patch.dict(os.environ, {'APPDATA': str(self.base/'roaming'), 'LOCALAPPDATA': str(self.base/'local')})
+        profile.start()
+        self.addCleanup(profile.stop)
         self.root = self.base/'synthetic-game'
         self.root.mkdir()
         self.write_source(1)

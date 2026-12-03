@@ -5,7 +5,7 @@ import unittest
 from companion.backup_destination import MARKER, REGISTRY
 from companion.paths import migrate_data
 from companion.service import Session
-import test_backup_destination as fixtures
+from tests import test_backup_destination as fixtures
 
 
 class ExternalDestinationMigrationTests(unittest.TestCase):

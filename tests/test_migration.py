@@ -21,8 +21,9 @@ from companion.service import Session
 
 class MigrationTests(unittest.TestCase):
     def setUp(self):
-        # Preserve synthetic originals for review; no real profile is consulted.
-        self.base = Path(tempfile.mkdtemp(prefix='denghuo-migration-test-'))
+        temporary = tempfile.TemporaryDirectory(prefix='denghuo-migration-test-')
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
         self.source = self.session('source')
         self.target = self.session('target')
         self.capture(self.source, 5, 1)
@@ -667,6 +668,48 @@ class MigrationTests(unittest.TestCase):
         self.target.settings['stop_at'] = '2002-01-01T00:00:00+08:00'
         self.target.refresh()
         self.assertNotEqual(self.target.exit_status()['id'], state['id'])
+
+    def test_staged_json_import_binds_archive_digest_and_context_beyond_header_limit(self):
+        server = Server(self.target)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 3)
+        self.addCleanup(server.shutdown)
+        headers = {'X-Companion-Token':server.token}
+        selected = ['draft:'+str(i)+'x'*230 for i in range(300)]
+        archive = self.bundle(['preference:font_scale'])
+        def send(route, content, mime, extra=None):
+            with urlopen(Request(server.origin+route, data=content,
+                    headers={**headers, 'Content-Type':mime, **(extra or {})}), timeout=4) as response:
+                return json.load(response)
+        for scope, method, prefix in (('migration','migration_action',''),('backups','backup_workflow','batch-')):
+            route = '/api/'+scope+'/'+prefix
+            context = {'X-Companion-Backup-Context':'fixture'} if scope=='backups' else {}
+            with self.subTest(scope=scope), patch.object(self.target, method,
+                    side_effect=[{'expected':'digest'}, {'success_count':len(selected)}]) as workflow:
+                preview = send(route+'preview?stage=1', archive, 'application/zip', context)
+                body = {'selected':selected, 'confirmed':True, 'preview_handle':preview['preview_handle'],
+                        'expected':'digest', **({'context':'fixture'} if context else {})}
+                self.assertGreater(len(json.dumps(body).encode()), 65536)
+                for changed in ({'expected':'old'}, {'context':'other'}):
+                    with self.assertRaises(HTTPError) as bad:
+                        send(route+'import', json.dumps({**body, **changed}).encode(), 'application/json')
+                    bad.exception.close()
+                    self.assertEqual(bad.exception.code, 400)
+                result = send(route+'import', json.dumps(body).encode(), 'application/json')
+                self.assertEqual(result['success_count'], len(selected))
+                call = workflow.call_args
+                self.assertEqual(call.args[1]['selected'], selected)
+                self.assertEqual(call.kwargs['raw'] if context else call.args[2], archive)
+                with self.assertRaises(HTTPError) as reused:
+                    send(route+'import', json.dumps(body).encode(), 'application/json')
+                reused.exception.close()
+                self.assertEqual(reused.exception.code, 400)
+        with patch('companion.server.time.monotonic', return_value=0):
+            expired = server.stage_preview('/api/migration', None, 'digest', archive)
+        with self.assertRaises(ValueError):
+            server.take_preview(expired, '/api/migration', None, 'digest')
 
     def test_real_http_guard_export_preview_import_and_utf8(self):
         server = Server(self.target)

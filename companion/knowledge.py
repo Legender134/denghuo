@@ -6,7 +6,6 @@ This persistence implementation is project-specific, not copied GUI infrastructu
 from __future__ import annotations
 
 import copy
-from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -18,6 +17,7 @@ import time
 import uuid
 
 from .backups import unlinked
+from .fs_safety import FileLock, staged_bytes, sync_directory
 
 MAX_BYTES = 1024*1024
 MAX_FAVORITES, MAX_RECENT, MAX_PLANS = 64, 30, 200
@@ -193,42 +193,29 @@ class KnowledgeWorkspace:
         self.generation = 0
         self.recovery_warning = ''
         self._protection_checked = False
+        self._status_cache = None
 
-    @contextmanager
     def _storage_lock(self):
         unlinked(self.path.parent).mkdir(parents=True, exist_ok=True)
-        with unlinked(self.path.with_name(self.path.stem+'.lock')).open('a+b') as stream:
-            try:
-                stream.seek(0)
-                if os.name == 'nt':
-                    import msvcrt
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise ValueError('另一个窗口正在保存资料库，请稍后重试') from exc
-            try:
-                if stream.seek(0, 2) == 0:
-                    stream.write(b'\0'); stream.flush()
-                yield
-            finally:
-                stream.seek(0)
-                if os.name == 'nt':msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                else:fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        return FileLock(unlinked(self.path.with_name(self.path.stem + '.lock')),
+                        busy_message='另一个窗口正在保存资料库，请稍后重试')
 
     def _healthy_directory(self):
         return unlinked(self.path.with_name(self.path.stem+'-healthy'))
 
-    def _healthy_bytes(self, identity):
+    def _healthy_document(self, identity):
         if not isinstance(identity, str) or not HEALTHY_ID.fullmatch(identity):
             raise ValueError('请选择清单中的健康副本')
         path = unlinked(self._healthy_directory()/(identity+'.json'))
         with path.open('rb') as stream:raw = stream.read(MAX_BYTES+1)
         if len(raw)>MAX_BYTES or hashlib.sha256(raw).hexdigest()!=identity:
             raise ValueError('健康副本字节已变化或无法核验，原件仍保留；请重新预览')
-        self._validate(library_json(raw))
-        return raw
+        value = library_json(raw)
+        self._validate(value)
+        return raw, value
+
+    def _healthy_bytes(self, identity):
+        return self._healthy_document(identity)[0]
 
     def _healthy_copies(self):
         directory = self._healthy_directory()
@@ -238,14 +225,21 @@ class KnowledgeWorkspace:
             if not HEALTHY_ID.fullmatch(path.stem):continue
             row = {'id':path.stem, 'available':False, 'error':''}
             try:
-                raw = self._healthy_bytes(path.stem)
-                value = library_json(raw)
+                raw, value = self._healthy_document(path.stem)
                 row.update(available=True, bytes=len(raw), time=path.stat().st_mtime, time_ns=path.stat().st_mtime_ns,
                            counts={key:len(value[key]) for key in ('favorites','recent','plans')})
             except (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError,OverflowError) as exc:
                 row['error'] = str(exc) or '副本无法核验，原件仍保留'
             rows.append(row)
         return sorted(rows, key=lambda row:(row.get('time_ns',0),row['id']), reverse=True)
+
+    def healthy_copies(self):
+        with self.lock:
+            return self._healthy_copies()
+
+    def read_healthy_copy(self, identity):
+        with self.lock:
+            return self._healthy_bytes(identity)
 
     def _retain_healthy(self, raw):
         """Called only after a successful primary commit, while holding the storage lock."""
@@ -421,42 +415,78 @@ class KnowledgeWorkspace:
         raw = json.dumps(row, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
         return {**copy.deepcopy(row), "note": row.get("note", ""), "record_revision": hashlib.sha256(raw).hexdigest()}
 
+    def read_state(self):
+        """Read a validated, caller-owned document and its compare-and-swap token."""
+        with self.lock:
+            return self._read()
+
+    validate_state = _validate
+
+    def import_state(self, value, expected):
+        """Commit a merged import only if the primary still has the expected bytes."""
+        with self.lock:
+            self._write(value, expected)
+
+    def _status_signature(self):
+        def stamp(path):
+            attrs = unlinked(path).stat()
+            return attrs.st_dev, attrs.st_ino, attrs.st_mtime_ns, attrs.st_size
+        try:
+            try:
+                primary = stamp(self.path)
+            except FileNotFoundError:
+                primary = None
+            copies = sorted((p.name, stamp(p)) for p in self._healthy_directory().glob('*.json')
+                            if HEALTHY_ID.fullmatch(p.stem))
+            if (primary and not primary[1]) or any(not fingerprint[1] for _, fingerprint in copies):
+                return None
+            return primary, copies, self.recovery_warning
+        except (OSError, ValueError):
+            return None
+
     def status(self):
         with self.lock:
-            try:
-                value,stamp = self._read()
-                try:copies = self._healthy_copies()
-                except (OSError,ValueError) as exc:
-                    copies = []
-                    self.recovery_warning = '资料库可读取，但健康副本暂不可核对：'+str(exc)
-                warning = self.recovery_warning or ('当前资料库健康副本尚未完成；已有资料仍可使用。' if stamp and not any(row['available'] and row['id']==stamp for row in copies) else '')
-                return {**copy.deepcopy(value), 'plans':[self.record_view(row) for row in value['plans']], 'available':True,'error':'',
-                        'recovery_warning':warning, 'healthy_copy_count':sum(row['available'] for row in copies)}
+            signature = self._status_signature()
+            if signature is not None and self._status_cache and signature == self._status_cache[0]:
+                return copy.deepcopy(self._status_cache[1])
+            result = self._read_status()
+            if result['available'] and signature is not None and signature == self._status_signature():
+                self._status_cache = signature, copy.deepcopy(result)
+            else:
+                self._status_cache = None
+            return result
+
+    def _read_status(self):
+        try:
+            value,stamp = self._read()
+            try:copies = self._healthy_copies()
             except (OSError,ValueError) as exc:
-                # Failure is visible without blocking unrelated session services.
-                return {'format':1,'favorites':[],'recent':[],'plans':[], 'available':False,
-                        'primary_missing':not self.path.exists(),
-                        'error':str(exc) if isinstance(exc,ValueError) else '收藏与方案库暂时无法访问；原文件仍保留，请检查助手数据目录权限'}
+                copies = []
+                self.recovery_warning = '资料库可读取，但健康副本暂不可核对：'+str(exc)
+            warning = self.recovery_warning or ('当前资料库健康副本尚未完成；已有资料仍可使用。' if stamp and not any(row['available'] and row['id']==stamp for row in copies) else '')
+            return {**copy.deepcopy(value), 'plans':[self.record_view(row) for row in value['plans']], 'available':True,'error':'',
+                    'recovery_warning':warning, 'healthy_copy_count':sum(row['available'] for row in copies)}
+        except (OSError,ValueError) as exc:
+            # Failure is visible without blocking unrelated session services.
+            return {'format':1,'favorites':[],'recent':[],'plans':[], 'available':False,
+                    'primary_missing':not self.path.exists(),
+                    'error':str(exc) if isinstance(exc,ValueError) else '收藏与方案库暂时无法访问；原文件仍保留，请检查助手数据目录权限'}
 
     def _write(self,value,expected):
         self._validate(value)
         raw = json.dumps(value,ensure_ascii=False,indent=2,allow_nan=False).encode('utf-8')
         if len(raw)>MAX_BYTES:raise ValueError('收藏与方案库已满，请减少方案后重试')
         self.path.parent.mkdir(parents=True,exist_ok=True)
-        pending = self.path.with_name(self.path.name+'.'+uuid.uuid4().hex+'.pending')
-        try:
-            with pending.open('xb') as stream:
-                stream.write(raw)
-                stream.flush()
+        with staged_bytes(self.path, raw) as pending:
             with self._storage_lock():
                 _,current = self._read()
                 if current!=expected:
                     raise ValueError('收藏与方案库刚被其他操作修改，请刷新后重试；已有记录仍保留')
-                pending.replace(self.path)
+                self._status_cache = None
+                pending.replace(unlinked(self.path))
+                sync_directory(self.path.parent)
                 self.generation += 1
                 self._checkpoint_saved(raw)
-        finally:
-            if pending.exists():pending.unlink()
 
     def remember(self,entry):
         identity(entry)
@@ -732,6 +762,33 @@ class KnowledgeWorkspace:
                 raise ValueError('所选健康副本已变化，尚未导出')
             return raw
 
+    def _publish_missing(self, staged):
+        try:
+            stream = self.path.open('xb')
+        except FileExistsError:
+            raise ValueError('主文件已重新出现，未覆盖；请重新预览') from None
+        written = None
+        try:
+            with stream:
+                try:
+                    stream.write(staged)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                finally:
+                    written = os.fstat(stream.fileno())
+            if self._recovery_bytes() != staged:
+                raise ValueError('恢复资料库落盘校验失败；请重新预览')
+        except (OSError, ValueError):
+            # A writer may have replaced or edited the file since we closed it.
+            try:
+                current = self.path.lstat()
+                if (written is not None and written.st_ino and os.path.samestat(written, current)
+                        and (written.st_size, written.st_mtime_ns) == (current.st_size, current.st_mtime_ns)):
+                    self.path.unlink()
+            except FileNotFoundError:
+                pass
+            raise
+
     def repair(self,expected,confirmed,source='current'):
         if confirmed is not True:
             raise ValueError('请先核对恢复预览并明确确认；尚未恢复资料库')
@@ -750,32 +807,29 @@ class KnowledgeWorkspace:
                 with preserved.open('xb') as stream:
                     stream.write(raw)
                     stream.flush()
+                    os.fsync(stream.fileno())
+                sync_directory(preserved.parent)
                 if preserved.read_bytes()!=raw:
                     raise ValueError('原件保留副本校验失败；尚未恢复资料库')
-            pending = self.path.with_name(self.path.name+'.'+uuid.uuid4().hex+'.pending')
-            try:
-                with pending.open('xb') as stream:
-                    stream.write(recovered_raw)
-                    stream.flush()
+            with staged_bytes(self.path, recovered_raw) as pending:
                 staged = pending.read_bytes()
-                if len(staged)>MAX_BYTES or library_json(staged)!=recovered:
+                if staged != recovered_raw or len(staged) > MAX_BYTES:
                     raise ValueError('恢复资料库校验失败；原文件未替换')
-                self._validate(library_json(staged))
+                document = library_json(staged)
+                self._validate(document)
+                if document != recovered:
+                    raise ValueError('恢复资料库与预览不一致；原文件未替换')
                 if self._recovery_stamp()!=expected:
                     raise ValueError('原资料库刚被修改'+('，保留副本已建立' if preserved is not None else '')+'，尚未恢复；请刷新后重新预览')
                 if source!='current' and library_json(self._healthy_bytes(source))!=recovered:
                     raise ValueError('所选健康副本已变化，尚未恢复')
+                self._status_cache = None
                 if raw is None:
-                    # Publish only if absent: a non-cooperating writer must not be overwritten.
-                    try:os.link(pending,self.path)
-                    except FileExistsError:
-                        raise ValueError('主文件已重新出现，未覆盖；请重新预览') from None
+                    self._publish_missing(staged)
                 else:
                     pending.replace(self.path)
                 self.generation += 1
                 self._checkpoint_saved(recovered_raw)
-            finally:
-                if pending.exists():pending.unlink()
             return {'preserved_file':preserved.name if preserved is not None else None,
                     'primary_missing':raw is None,'mode':preview['mode'],'source':source,
                     'recovered_count':preview['healthy_count'],'categories':preview['categories']}

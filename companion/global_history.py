@@ -180,7 +180,7 @@ def _source(root, deadline=None):
     return identity, {name: value for name, value in raw.items() if value is not None}
 
 
-def _health(manager, root, state, **extra):
+def health_record(manager, root, state, **extra):
     return {'root': str(Path(root)), 'state': state, 'protected': state == 'protected',
             'raw_retained': False, 'error': '', 'checked_at': manager.clock(), **extra}
 
@@ -215,7 +215,7 @@ def capture(manager, root, deadline=None):
     check_capture_deadline(deadline)
     manager.ensure_storage()
     if not manager.enabled:
-        return _health(manager, root, 'paused')
+        return health_record(manager, root, 'paused')
     from .global_history_maintenance import pending as maintenance_pending
     with files._transaction_lock(manager, root):
         check_capture_deadline(deadline)
@@ -226,9 +226,9 @@ def capture(manager, root, deadline=None):
         try:
             initial_identity, source = _source(root, deadline)
         except FileNotFoundError:
-            return _health(manager, root, 'waiting')
+            return health_record(manager, root, 'waiting')
         if not source:
-            return _health(manager, root, 'waiting')
+            return health_record(manager, root, 'waiting')
         identity, current = _source(root, deadline)
         if identity != initial_identity or current != source:
             raise ValueError('全局进度正在变化，稍后自动重试；原件仍保留。')
@@ -248,7 +248,7 @@ def capture(manager, root, deadline=None):
                 manager.ensure_storage()
                 if _source(root, deadline) != (identity, current):
                     raise ValueError('确认期间全局进度变化，稍后自动重试；尚未确认保护。')
-                return _health(manager, root, 'warning' if error else 'protected', raw_retained=True,
+                return health_record(manager, root, 'warning' if error else 'protected', raw_retained=True,
                                error=error, snapshot_id=row['id'], files=entries)
         history, damaged = _scan(manager, root, deadline=deadline)
         space = usage(directory)
@@ -295,7 +295,7 @@ def capture(manager, root, deadline=None):
         manager.ensure_storage()
         if _source(root, deadline) != (identity, current):
             raise ValueError('确认期间全局进度变化，稍后自动重试；尚未确认保护。')
-        return _health(manager, root, 'warning' if error else 'protected', raw_retained=True,
+        return health_record(manager, root, 'warning' if error else 'protected', raw_retained=True,
             error=error, snapshot_id=row['id'], files=entries, count=len(history)+int(not unchanged),
             pending_originals=space['pending_originals'])
 
@@ -318,7 +318,7 @@ def status(manager, root, library, archive_id=None):
     space['archived_count_complete'] = all(row['count'] is not None for row in archives)
     space['total_local_bytes'] = space['active_bytes']+space['archived_bytes']+space['maintenance_bytes']
     current_library = manager.scope(root).name == manager.scope(library).name
-    health = _health(manager, root, 'archived' if not current_library or archive_id else 'paused' if not manager.enabled else 'waiting')
+    health = health_record(manager, root, 'archived' if not current_library or archive_id else 'paused' if not manager.enabled else 'waiting')
     try:
         pending_maintenance = maintenance.maintenance_recovery_preview(manager, root, library)
     except (OSError, ValueError) as exc:
@@ -350,17 +350,17 @@ def status(manager, root, library, archive_id=None):
                             files.validate(name, raw)
                         except ValueError as exc:
                             errors.append(str(exc))
-                    health = _health(manager, root, 'warning' if errors else 'protected', raw_retained=True,
+                    health = health_record(manager, root, 'warning' if errors else 'protected', raw_retained=True,
                                      error='；'.join(errors), snapshot_id=history[0]['id'], files=history[0]['files'])
                 else:
-                    health = _health(manager, root, 'working', error='当前全局文件有新变化，等待自动历史捕获。')
+                    health = health_record(manager, root, 'working', error='当前全局文件有新变化，等待自动历史捕获。')
                     published = manager.global_health_status(root)
                     if published['state'] == 'blocked':
                         health = published
         except FileNotFoundError:
             pass
         except (OSError, ValueError) as exc:
-            health = _health(manager, root, 'blocked', error=str(exc))
+            health = health_record(manager, root, 'blocked', error=str(exc))
     return {'library': manager.scope(library).name, 'current_library': current_library, 'health': health,
             'directory': str(directory), 'history': history, 'storage': space, 'snapshot_limit': MAX_SNAPSHOTS,
             'archive': archive_id, 'archives': archives, 'damaged_rows': damaged,

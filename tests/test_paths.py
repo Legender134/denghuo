@@ -3,15 +3,82 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
 
+from companion import startup_migration
 from companion.paths import data_directory, migrate_data
 
 
 class DataPathTests(unittest.TestCase):
+    def test_migration_syncs_copies_and_directories_before_the_marker_and_publication(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, destination = root / 'old', root / 'new'
+            nested = source / 'backups' / 'scope'
+            nested.mkdir(parents=True)
+            (source/'settings.json').write_text(json.dumps({'save_root':str(root/'saves'), 'slot':1,
+                                                           'mode':'save', 'reveal':False}))
+            (nested/'kept.zip').write_bytes(b'original bytes')
+            events, synced = [], set()
+            fsync, sync = os.fsync, startup_migration._sync_migration_directory
+            write = startup_migration.durable_write_bytes
+            def file_sync(fd):
+                attrs = os.fstat(fd)
+                synced.add((attrs.st_dev, attrs.st_ino))
+                fsync(fd)
+            def dir_sync(path):
+                sync(path)
+                events.append(Path(path))
+            def complete(path, data):
+                stage = path.parent.parent
+                self.assertFalse(destination.exists())
+                self.assertTrue(startup_migration._incomplete_migration(stage))
+                for name in ('settings.json', 'backups/scope/kept.zip', 'migration.json'):
+                    attrs = (stage/name).stat()
+                    self.assertIn((attrs.st_dev,attrs.st_ino), synced, name)
+                order = events.index(stage/'backups/scope')
+                self.assertLess(order, events.index(stage/'backups'))
+                self.assertIn(stage, events[order+1:])
+                events.append('complete')
+                write(path, data)
+            with patch.object(os, 'fsync', file_sync), patch.object(startup_migration, '_sync_migration_directory', dir_sync), patch.object(startup_migration, 'durable_write_bytes', complete):
+                migrate_data(destination, [source])
+            self.assertEqual(events[-1], destination.parent)
+            self.assertIn('complete', events)
+            self.assertFalse(startup_migration._incomplete_migration(destination))
+            self.assertEqual((destination/'backups/scope/kept.zip').read_bytes(), b'original bytes')
+
+    def test_incomplete_migration_retries_preserving_partial_and_accepts_unmarked_legacy(self):
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            source, destination = base/'old', base/'new'
+            source.mkdir()
+            settings = json.dumps({'save_root':str(base/'saves'), 'slot':1,'mode':'save','reveal':False}).encode()
+            (source/'settings.json').write_bytes(settings)
+            migrate_data(destination, [source])
+            marker = destination / startup_migration.MIGRATION_STATE / 'complete'
+            for partial in (None, b'com'):
+                if partial is None:
+                    marker.unlink()
+                else:
+                    marker.write_bytes(partial)
+                (destination/'settings.json').write_bytes(b'partial user bytes')
+                with self.assertRaisesRegex(ValueError, '完成标记'):
+                    migrate_data(destination, [])
+                report = migrate_data(destination, [source])
+                kept = Path(report['preserved_incomplete_directory'])
+                self.assertEqual((kept/'settings.json').read_bytes(), b'partial user bytes')
+                self.assertEqual((destination/'settings.json').read_bytes(), settings)
+                self.assertIsNone(migrate_data(destination, [source]))
+            legacy = base/'legacy'
+            legacy.mkdir()
+            (legacy/'migration.json').write_bytes(b'{"source":"older install"}')
+            (legacy/'personal').write_bytes(b'keep')
+            self.assertIsNone(migrate_data(legacy,[source]))
+            self.assertEqual({p.name for p in legacy.iterdir()}, {'personal','migration.json'})
+
     def test_failed_first_migration_retries_after_startup_diagnostic(self):
         from companion.diagnostics import report_failure
         from companion.service import Session
@@ -41,7 +108,7 @@ class DataPathTests(unittest.TestCase):
                 root=Path(folder);old=root/'old';old.mkdir();saves=root/'synthetic-saves';saves.mkdir()
                 (old/'settings.json').write_text(json.dumps({'save_root':str(saves),'slot':1,'mode':'save','reveal':False}),encoding='utf-8')
                 destination=root/'new';destination.mkdir();(destination/'startup-error.log').write_bytes(b'original error')
-                original_copy=shutil.copy2
+                original_copy=startup_migration._copy_synced
                 original_replace=Path.replace
                 def copy(source,target):
                     result=original_copy(source,target)
@@ -52,7 +119,7 @@ class DataPathTests(unittest.TestCase):
                     if not concurrent and path.name.startswith('new.migration-'):
                         raise OSError('simulated publication failure')
                     return original_replace(path,target)
-                with patch('companion.paths.shutil.copy2',side_effect=copy),patch.object(Path,'replace',replace):
+                with patch('companion.startup_migration._copy_synced',side_effect=copy),patch.object(Path,'replace',replace):
                     with self.assertRaises((ValueError,OSError)): migrate_data(destination,[old])
                 self.assertEqual((destination/'startup-error.log').read_bytes(),b'original error')
                 if concurrent:
@@ -172,14 +239,14 @@ class DataPathTests(unittest.TestCase):
                 root=Path(directory);source,saves,manager,capture=self.migration_backup_fixture(root)
                 session=Session(source/'settings.json');session.knowledge.favorite('items.waterskin',True)
                 healthy=session.knowledge.path.read_bytes();session.knowledge.path.replace(root/'held-primary.json')
-                copy=shutil.copy2
+                copy=startup_migration._copy_synced
                 def competing(previous,target):
                     result=copy(previous,target)
                     if Path(previous).parent.name=='knowledge-healthy':session.knowledge.path.write_bytes(healthy)
                     return result
                 destination=root/'new'
                 if race:
-                    with patch('companion.paths.shutil.copy2',side_effect=competing):
+                    with patch('companion.startup_migration._copy_synced',side_effect=competing):
                         with self.assertRaisesRegex(ValueError,'已变化'):migrate_data(destination,[source])
                     self.assertEqual(session.knowledge.path.read_bytes(),healthy)
                 else:
@@ -187,7 +254,7 @@ class DataPathTests(unittest.TestCase):
                     def bounded(path,maximum):
                         actual=_migration_size(path,maximum)
                         return 600*1024*1024 if Path(path).parent.parent.name=='backup-recycle' else actual
-                    with patch('companion.paths._migration_size',side_effect=bounded):
+                    with patch('companion.startup_migration._migration_size',side_effect=bounded):
                         with self.assertRaisesRegex(ValueError,'合计超过'):migrate_data(destination,[source])
                 self.assertFalse(destination.exists())
 
@@ -376,7 +443,7 @@ class DataPathTests(unittest.TestCase):
                 settings.write_text(json.dumps({'save_root': str(root/'saves'), 'slot': 'auto', 'mode': 'save', 'reveal': False}))
                 if kind == 'changed-earlier-source':
                     (source/'knowledge.json').write_text('{"format":1,"favorites":[],"recent":[],"plans":[]}')
-                destination = root/'new'; copy = shutil.copy2
+                destination = root/'new'; copy = startup_migration._copy_synced
                 def damaged_copy(previous, target):
                     result = copy(previous, target)
                     if kind == 'corrupt-copy': Path(target).write_bytes(b'{"corrupt copy":true}')
@@ -386,7 +453,7 @@ class DataPathTests(unittest.TestCase):
                     else:
                         destination.mkdir(); (destination/'user-owned').write_bytes(b'keep')
                     return result
-                with patch('companion.paths.shutil.copy2', side_effect=damaged_copy):
+                with patch('companion.startup_migration._copy_synced', side_effect=damaged_copy):
                     with self.assertRaises(ValueError): migrate_data(destination, [source])
                 if kind == 'new-destination':
                     self.assertEqual(list(destination.iterdir()), [destination/'user-owned'])
@@ -394,6 +461,41 @@ class DataPathTests(unittest.TestCase):
                 else:
                     self.assertFalse(destination.exists())
                 if kind == 'changed-source': self.assertEqual(settings.read_bytes(), b'{"changed source":true}')
+
+    def test_new_members_during_copy_abort_and_are_carried_on_retry(self):
+        from companion.session_exit import ExitDraftStore, ExitRecoveryJournal
+        for category in ('saved', 'checkpoint', 'play-mode.json', 'companion-window.json', 'overlay-layout.json'):
+            with self.subTest(category=category), tempfile.TemporaryDirectory() as directory:
+                base = Path(directory)
+                source = base / 'old'
+                source.mkdir()
+                settings = json.dumps({'save_root': str(base/'saves'), 'slot': 'auto',
+                                       'mode': 'save', 'reveal': False}).encode()
+                (source/'settings.json').write_bytes(settings)
+                store = ExitDraftStore(source/'exit-drafts')
+                copy = startup_migration._copy_synced
+                def concurrent(previous, target):
+                    result = copy(previous, target)
+                    if previous.name == 'settings.json':
+                        if category == 'saved':
+                            store.save('web-12345678', 'workspace', '退出前草稿', {'raw': '最新'})
+                        elif category == 'checkpoint':
+                            journal = ExitRecoveryJournal(source/'exit-recovery', store)
+                            journal.checkpoint('web-12345678', 1, True, {'raw': '最新'}, 'web', '窗口')
+                        else:
+                            (source/category).write_bytes(b'{"new":true}')
+                    return result
+                with patch('companion.startup_migration._copy_synced', side_effect=concurrent):
+                    with self.assertRaisesRegex(ValueError, '迁移期间已变化'):
+                        migrate_data(base/'new', [source])
+                self.assertFalse((base/'new').exists())
+                self.assertEqual((source/'settings.json').read_bytes(), settings)
+                members = {path.relative_to(source): path.read_bytes() for path in source.rglob('*.json')}
+                self.assertEqual(len(members), 2)
+                migrate_data(base/'new', [source])
+                for name, raw in members.items():
+                    self.assertEqual((source/name).read_bytes(), raw)
+                    self.assertEqual((base/'new'/name).read_bytes(), raw)
 
     def test_recovery_over_size_or_count_never_publishes_or_changes_originals(self):
         from companion.session_exit import MAX_DRAFT_FILE
@@ -578,7 +680,7 @@ class DataPathTests(unittest.TestCase):
             raw=json.dumps({'save_root':str(root),'slot':1,'mode':'save','reveal':False})
             (source/'settings.json').write_text(raw)
             destination=root/'new'
-            with patch('companion.paths.shutil.copy2',side_effect=OSError('controlled copy failure')):
+            with patch('companion.startup_migration._copy_synced',side_effect=OSError('controlled copy failure')):
                 with self.assertRaises(OSError):migrate_data(destination,[source])
             self.assertFalse(destination.exists())
             self.assertEqual((source/'settings.json').read_text(),raw)

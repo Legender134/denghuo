@@ -92,6 +92,40 @@ class BackupDestinationTests(unittest.TestCase):
             with self.assertRaises(Crash):manager.capture(self.saves,1)
         return rows,original
 
+    def stage_indexes(self, count, reason):
+        manager = self.session.backups
+        source = manager.scope(self.saves)
+        target = self.target / 'backups' / source.name
+        row = {'format':1, 'slot':1, 'backup_id':'b'*64, 'files':{'game.dat':'c'*64},
+               'time':self.now, 'reason':reason}
+        records = {}
+        for side, directory in enumerate((source, target)):
+            directory.mkdir(parents=True, exist_ok=True)
+            rows = {f'.denghuo-stage-1-{side}-{i:08x}':row for i in range(count)}
+            (directory / 'stages.json').write_bytes(json.dumps(rows,indent=2).encode())
+            records.update(rows)
+        return source / 'stages.json', target / 'stages.json', records
+
+    def test_large_stage_indexes_preview_and_apply_with_identical_records(self):
+        source, target, records = self.stage_indexes(1150, 'x'*970)
+        original = source.read_bytes()
+        preview = self.preview()
+        self.session.backup_destination_action(self.request('apply', expected=preview['expected'], confirmed=True))
+        self.assertGreater(target.stat().st_size, 2*1024*1024)
+        self.assertLess(target.stat().st_size, 4*1024*1024)
+        self.assertEqual(self.session.backups.stage_records(self.saves), records)
+        self.assertEqual(source.read_bytes(), original)
+
+    def test_stage_merge_refuses_excess_bytes_and_records_before_any_copy(self):
+        for count, reason, error in ((1800, 'x'*1000, '4 MiB'), (5001, '', '数量')):
+            with self.subTest(count=count):
+                source, target, _ = self.stage_indexes(count, reason)
+                before = [p.read_bytes() for p in (source,target)]
+                self.assertTrue(all(len(raw) < 4*1024*1024 for raw in before))
+                with self.assertRaisesRegex(ValueError, error):
+                    self.preview()
+                self.assertEqual([p.read_bytes() for p in (source,target)], before)
+
     def test_pending_source_destination_preview_is_read_only_and_confirmation_only_recovers(self):
         for landing in ('move','finish'):
             with self.subTest(landing=landing):

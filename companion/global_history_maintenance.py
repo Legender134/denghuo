@@ -292,10 +292,10 @@ def _receipt(manager, root, library, row, direction):
         try:
             health = h.capture(manager, root)
         except (OSError, ValueError) as exc:
-            health = h._health(manager, root, 'blocked', error=str(exc))
+            health = h.health_record(manager, root, 'blocked', error=str(exc))
         manager.global_health = health
     elif manager.scope(root) != manager.scope(library):
-        health = h._health(manager, root, 'archived')
+        health = h.health_record(manager, root, 'archived')
     else:
         health = h.status(manager, root, library)['health']
     rows, damaged = h._scan(manager, library)

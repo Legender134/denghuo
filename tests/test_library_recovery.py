@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -30,6 +31,35 @@ class LibraryRecoveryTests(unittest.TestCase):
             {'hp':3,'max_hp':30,'hero_level':5}, note='独立备注\n原条件')
         self.healthy = json.loads(self.store.export())['plans'][0]
 
+    def test_status_detects_equal_size_and_mtime_replacement(self):
+        primary = self.store.path
+        self.assertTrue(self.store.status()['available'])
+        before = primary.stat()
+        broken = primary.with_suffix('.replacement')
+        broken.write_bytes(b'!' * before.st_size)
+        os.utime(broken, ns=(before.st_atime_ns, before.st_mtime_ns))
+        if before.st_ino:
+            self.assertFalse(primary.samefile(broken))
+        broken.replace(primary)
+        self.assertEqual(primary.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertFalse(self.store.status()['available'])
+
+    def test_zero_inode_forces_content_verification_on_each_status(self):
+        primary = self.store.path
+        original_stat = Path.stat
+        def zero_inode(path, *args, **kwargs):
+            attrs = original_stat(path, *args, **kwargs)
+            if path == primary and kwargs.get('follow_symlinks', True):
+                return SimpleNamespace(st_mode=attrs.st_mode, st_dev=attrs.st_dev, st_ino=0,
+                                       st_size=attrs.st_size, st_mtime_ns=attrs.st_mtime_ns)
+            return attrs
+        before = primary.stat()
+        with patch.object(Path, 'stat', zero_inode):
+            self.assertTrue(self.store.status()['available'])
+            primary.write_bytes(b'!' * before.st_size)
+            os.utime(primary, ns=(before.st_atime_ns, before.st_mtime_ns))
+            self.assertFalse(self.store.status()['available'])
+
     def missing_primary(self):
         self.store.favorite('items.waterskin', True)
         self.store.remember('actors.buffs.healing')
@@ -57,7 +87,9 @@ class LibraryRecoveryTests(unittest.TestCase):
         exported = reopened.repair_export(selected['expected'],source)
         self.assertEqual(json.loads(exported),json.loads(held.read_bytes()))
         self.assertFalse(reopened.path.exists())
-        receipt = reopened.repair(selected['expected'],True,source)
+        with patch('os.link', side_effect=OSError(1, 'Incorrect function')):
+            receipt = reopened.repair(selected['expected'],True,source)
+        self.assertEqual(reopened.path.read_bytes(), exported)
         self.assertIsNone(receipt['preserved_file'])
         self.assertTrue(receipt['primary_missing'])
         self.assertEqual(reopened.reopen(self.healthy['id'])['plan']['note'],'独立备注\n原条件')
@@ -82,15 +114,15 @@ class LibraryRecoveryTests(unittest.TestCase):
         self.assertEqual(held.read_bytes(),copies[source+'.json'])
 
     def test_missing_primary_publication_never_overwrites_a_late_writer(self):
-        import os
         held, copies, source = self.missing_primary()
         preview = self.store.repair_preview(source)
         competing = b'{"format":1,"favorites":["items.waterskin"],"recent":[],"plans":[]}'
-        link = os.link
-        def race(staged,target):
-            Path(target).write_bytes(competing)
-            return link(staged,target)
-        with patch('companion.knowledge.os.link',side_effect=race):
+        original_open = Path.open
+        def race(path, mode='r', *args, **kwargs):
+            if path == self.store.path and mode == 'xb':
+                path.write_bytes(competing)
+            return original_open(path, mode, *args, **kwargs)
+        with patch.object(Path, 'open', race):
             with self.assertRaisesRegex(ValueError,'重新出现'):self.store.repair(preview['expected'],True,source)
         self.assertEqual(self.store.path.read_bytes(),competing)
         self.assertEqual({path.name:path.read_bytes() for path in self.store._healthy_directory().glob('*.json')},copies)
@@ -100,11 +132,46 @@ class LibraryRecoveryTests(unittest.TestCase):
     def test_missing_primary_publication_failure_keeps_all_generations_and_absence(self):
         held, copies, source = self.missing_primary()
         preview = self.store.repair_preview(source)
-        with patch('companion.knowledge.os.link',side_effect=OSError('controlled publication failure')):
+        fsync = os.fsync
+        def fail_primary(fd):
+            if self.store.path.exists() and os.path.samestat(os.fstat(fd), self.store.path.stat()):
+                raise OSError('controlled publication failure')
+            return fsync(fd)
+        with patch('os.fsync', side_effect=fail_primary):
             with self.assertRaisesRegex(OSError,'controlled'):self.store.repair(preview['expected'],True,source)
         self.assertFalse(self.store.path.exists())
         self.assertEqual({path.name:path.read_bytes() for path in self.store._healthy_directory().glob('*.json')},copies)
         self.assertEqual(list(self.directory.glob('knowledge.json.*.pending')),[])
+
+    def test_failed_readback_removes_only_the_primary_created_by_repair(self):
+        _, copies, source = self.missing_primary()
+        preview = self.store.repair_preview(source)
+        read = self.store._recovery_bytes
+        path = self.store.path
+        for change in ('readback', 'edit', 'replace'):
+            with self.subTest(change=change):
+                def corrupt():
+                    if not path.exists():
+                        return read()
+                    if change == 'readback':
+                        return b'incomplete'
+                    if change == 'edit':
+                        path.write_bytes(b'other writer')
+                    else:
+                        replacement = self.directory/'competing.json'
+                        replacement.write_bytes(b'other writer')
+                        replacement.replace(path)
+                    return read()
+                with patch.object(self.store, '_recovery_bytes', corrupt), self.assertRaisesRegex(ValueError, '落盘校验失败'):
+                    self.store.repair(preview['expected'], True, source)
+                if change == 'readback':
+                    self.assertFalse(path.exists())
+                else:
+                    self.assertEqual(path.read_bytes(), b'other writer')
+                    path.replace(self.directory/(change+'.json'))
+                self.assertEqual({p.name:p.read_bytes() for p in self.store._healthy_directory().glob('*.json')}, copies)
+                self.assertEqual(list(self.directory.glob('knowledge.json.*.pending')), [])
+                self.assertEqual(self.store.generation, 3)
 
     def test_missing_primary_export_rechecks_a_source_changed_during_serialization(self):
         held, copies, source = self.missing_primary()

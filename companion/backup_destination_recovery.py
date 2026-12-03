@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import json
 from itertools import islice
-import os
 from pathlib import Path, PurePosixPath
 import re
 import uuid
 
 from .backups import unlinked
+from .fs_safety import durable_write_bytes
 
 PENDING = 'backup-destination-pending.json'
 PREFIX = '.denghuo-destination-transaction-'
@@ -33,18 +33,7 @@ def durable_json(path, value):
     raw = json.dumps(value, ensure_ascii=True, sort_keys=True, indent=2).encode('utf-8')
     if len(raw) > MAX_RECORD:
         raise ValueError('切换恢复记录超过容量，尚未发布目录交换；原件仍保留。')
-    pending = unlinked(path.with_name(path.name+'.'+uuid.uuid4().hex+'.pending'))
-    with pending.open('xb') as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
-    pending.replace(unlinked(path))
-    if os.name == 'posix':
-        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+    durable_write_bytes(unlinked(path), raw)
 
 
 def save(config_path, record, state):

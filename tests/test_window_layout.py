@@ -1,7 +1,12 @@
+from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from companion.window_layout import DEFAULT, LEGACY_KEYS, WindowLayout, validate
 
@@ -40,6 +45,41 @@ class WindowLayoutTests(unittest.TestCase):
         self.assertEqual(reopened.values, values)
         self.assertEqual(self.config.read_bytes(), b'personal settings unchanged')
 
+    def test_other_process_cannot_read_or_publish_during_a_reset(self):
+        from companion import window_layout
+        layout = WindowLayout(self.config)
+        self.addCleanup(layout.close)
+        original = b'externally edited layout'
+        self.path.write_bytes(original)
+        publish = window_layout.atomic_json
+        observations = []
+        child = """
+import json, sys
+from companion.window_layout import DEFAULT, WindowLayout
+layout = WindowLayout(sys.argv[1])
+read_error = layout.error
+layout.update({**DEFAULT, 'width': 444}, reset=True)
+assert layout.flush(4) and layout.close()
+print(json.dumps([read_error, layout.error]))
+"""
+        def contested(path, value):
+            result = subprocess.run([sys.executable, '-B', '-c', child, str(self.config)],
+                                    cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=8)
+            observations.append((result.returncode, result.stdout, path.read_bytes()))
+            publish(path, value)
+        with patch.object(window_layout, 'atomic_json', contested):
+            layout.update({**DEFAULT, 'width':555}, reset=True)
+            self.assertTrue(layout.flush(10))
+        self.assertFalse(layout.error)
+        (status, output, during), = observations
+        self.assertEqual(status, 0)
+        for message in json.loads(output):
+            self.assertIn('另一窗口', message)
+        self.assertEqual(during, original)
+        kept, = self.path.parent.glob('companion-window.before-reset-*.json')
+        self.assertEqual(kept.read_bytes(), original)
+        self.assertEqual(json.loads(self.path.read_bytes())['width'], 555)
+
     def test_external_changes_are_preserved_until_explicit_layout_reset(self):
         self.path.write_text(json.dumps(DEFAULT), encoding='utf8')
         layout = WindowLayout(self.config)
@@ -51,6 +91,42 @@ class WindowLayoutTests(unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_bytes()), DEFAULT)
         preserved = list(self.path.parent.glob('companion-window.before-reset-*.json'))
         self.assertEqual(len(preserved), 1); self.assertEqual(preserved[0].read_bytes(), original)
+
+    def test_oversized_layout_is_read_with_a_limit_and_preserved_in_full_on_reset(self):
+        original = bytes(range(256)) * 8193
+        self.path.write_bytes(original)
+        opened = Path.open
+        reads = []
+        @contextmanager
+        def bounded(path, *args, **kwargs):
+            with opened(path, *args, **kwargs) as stream:
+                class Reader:
+                    def read(inner, size=-1):
+                        self.assertGreater(size, 0)
+                        self.assertLessEqual(size, 65536)
+                        reads.append(size)
+                        return stream.read(size)
+                yield Reader()
+        def checked_open(path, *args, **kwargs):
+            if path == self.path and args == ('rb',):
+                return bounded(path, *args, **kwargs)
+            return opened(path, *args, **kwargs)
+        with patch.object(Path, 'open', checked_open):
+            layout = WindowLayout(self.config)
+            self.addCleanup(layout.close)
+            self.assertEqual(reads, [8193])
+            self.assertIn('过大', layout.error)
+            layout.update(DEFAULT)
+            self.assertTrue(layout.flush(5))
+            self.assertEqual(reads, [8193, 8193])
+            layout.update(DEFAULT, reset=True)
+            self.assertTrue(layout.flush(5))
+            self.assertFalse(layout.error)
+        self.assertIn(65536, reads)
+        preserved, = self.path.parent.glob('companion-window.before-reset-*.json')
+        self.assertIn(hashlib.sha256(original).hexdigest()[:12], preserved.name)
+        self.assertEqual(preserved.read_bytes(), original)
+        self.assertEqual(json.loads(self.path.read_bytes()), DEFAULT)
 
     def test_startup_alone_does_not_create_or_replace_geometry(self):
         layout = WindowLayout(self.config); layout.close(); self.assertFalse(self.path.exists())

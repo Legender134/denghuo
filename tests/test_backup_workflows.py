@@ -4,6 +4,8 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -14,6 +16,51 @@ from zipfile import ZipFile, ZIP_STORED
 
 from companion.backups import BackupManager
 from companion import backup_workflows as flows
+
+
+def interrupt_removal(directory, entry, cut, identity, clock, token):
+    """Child-only fault injection. A real exit bypasses Python cleanup and rollback."""
+    from companion.backups import atomic_json
+    base = Path(directory)
+    root = base/'saves'
+    manager = BackupManager(base/'backups', clock=lambda: int(clock), closed_check=lambda: None)
+    intent = manager.scope(root)/'automatic-retention-pending.json'
+    replace, unlink = Path.replace, Path.unlink
+
+    def publish(path, value):
+        atomic_json(path, value)
+        boundary = {'automatic-retention-pending.json': 'intent',
+                    'history.json': 'history', 'timeline.json': 'timeline'}.get(path.name)
+        if path.parent.parent.name == 'backup-recycle':
+            boundary = 'metadata'
+        if boundary == cut:
+            os._exit(73)
+
+    def move(path, target):
+        result = replace(path, target)
+        if cut == 'zip' and path.suffix == '.zip' and target.parent.parent.name == 'backup-recycle':
+            os._exit(73)
+        return result
+
+    def finish(path, *args, **kwargs):
+        if cut == 'cleanup' and path == intent:
+            os._exit(73)
+        result = unlink(path, *args, **kwargs)
+        if cut == 'committed' and path == intent:
+            os._exit(73)
+        return result
+
+    with (patch('companion.backups.atomic_json', publish), patch.object(Path, 'replace', move),
+          patch.object(Path, 'unlink', finish), patch.object(flows, 'AUTOMATIC_KEEP', 1),
+          patch('companion.backups.MAX_HISTORY', 3)):
+        if entry == 'single':
+            manager.remove(root, {'slot': 1, 'id': identity, 'confirm': '移出备份 1'})
+        elif entry == 'batch':
+            flows.archive_retention(manager, root, {'policy': {'keep_per_slot': 1},
+                                    'expected': token, 'confirmed': True})
+        else:
+            manager.capture(root, 1)
+    raise AssertionError(f'missed removal boundary {entry} / {cut}')
 
 
 class BackupWorkflowTests(unittest.TestCase):
@@ -191,6 +238,80 @@ class BackupWorkflowTests(unittest.TestCase):
                     self.assertIn(latest['id'],[row['id'] for row in restarted.history(self.root,discover=False)])
         self.manager,self.root = initial_manager,initial_root
 
+    def test_removal_crash_boundaries_restore_exact_bytes_for_every_entry_point(self):
+        from companion.fs_safety import json_bytes
+        child = 'import sys; from tests.test_backup_workflows import interrupt_removal; interrupt_removal(*sys.argv[1:])'
+        for entry in ('single', 'batch', 'automatic'):
+            for cut in ('intent', 'zip', 'metadata', 'history', 'timeline', 'cleanup', 'committed'):
+                with self.subTest(entry=entry, cut=cut):
+                    base = self.base / entry / cut
+                    self.root = base / 'saves'
+                    self.root.mkdir(parents=True)
+                    self.manager = BackupManager(base/'backups', clock=lambda: self.clock, closed_check=lambda: None)
+                    rows = [self.capture(hp) for hp in (20, 19, 18)]
+                    scope = self.manager.scope(self.root)
+                    history, timeline = scope/'history.json', scope/'timeline.json'
+                    # Noncanonical formatting distinguishes exact rollback from re-serialization.
+                    history.write_bytes(history.read_bytes() + b'  \n')
+                    timeline.write_bytes(json.dumps(rows, ensure_ascii=False).encode() + b'\n')
+                    token = ''
+                    if entry == 'automatic':
+                        self.enable_automatic()
+                        with patch.object(self.manager, 'capture'):
+                            self.capture(17)  # Only prepare the new game bytes for the child.
+                    if entry == 'batch':
+                        token = flows.retention_preview(self.manager, self.root, {'policy': {'keep_per_slot': 1}})['expected']
+                    before = {p.name: p.read_bytes() for p in scope.iterdir() if p.is_file()}
+                    active = self.manager.history(self.root, discover=False)
+                    first = min(active, key=lambda row: row['last_seen'])
+                    outcome = subprocess.run([sys.executable, '-B', '-c', child, str(base), entry, cut,
+                                              first['id'], str(self.clock), token],
+                                             cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=30)
+                    self.assertEqual(outcome.returncode, 73, outcome.stderr.decode(errors='replace'))
+                    restarted = BackupManager(base/'backups')
+                    restarted.history(self.root)
+                    restarted.history(self.root)
+                    retained = [p for p in (base/'backup-recycle').rglob('*') if p.is_file()]
+                    if cut == 'committed':
+                        archive, = [p for p in retained if p.suffix == '.zip']
+                        self.assertEqual(archive.read_bytes(), before.pop(first['id']+'.zip'))
+                        sidecar = {'id': first['id'], 'slot': 1, 'label': first.get('label', ''),
+                                   'first_seen': first['time'], 'last_seen': first['last_seen'], 'locked': False}
+                        self.assertEqual(archive.with_suffix('.json').read_bytes(), json_bytes(sidecar))
+                        self.assertEqual(set(retained), {archive, archive.with_suffix('.json')})
+                        before['history.json'] = json_bytes([r for r in active if r['id'] != first['id']])
+                        before['timeline.json'] = json_bytes([r for r in rows if r['id'] != first['id']])
+                    else:
+                        self.assertFalse(retained)
+                    self.assertEqual({p.name: p.read_bytes() for p in scope.iterdir() if p.is_file()}, before)
+
+    def test_tied_latest_are_protected_by_details_manual_and_automatic_retention(self):
+        from companion import backup_libraries
+        from companion.backups import atomic_json
+        rows = [self.capture(hp) for hp in (20, 19, 18)]
+        other = self.capture(21, slot=2)
+        scope = self.manager.scope(self.root)
+        history = self.manager.history(self.root)
+        latest = max(row['last_seen'] for row in history)
+        for row in history:
+            if row['id'] in (rows[1]['id'], rows[2]['id']):
+                row['last_seen'] = latest
+        atomic_json(scope/'history.json', history)
+        expected = {rows[1]['id'], rows[2]['id'], other['id']}
+        details = backup_libraries.details(self.manager, scope.name, self.root)['groups'][0]['rows']
+        manual = flows.retention_preview(self.manager, self.root, {'policy': {'keep_per_slot': 1}})
+        with patch.object(flows, 'AUTOMATIC_KEEP', 1):
+            auto = flows.automatic_preview(self.manager, self.root)
+        for group in (details, manual['kept'], auto['kept']):
+            self.assertEqual({row['id'] for row in group if row['protected']}, expected)
+        for preview in (manual, auto):
+            self.assertEqual([row['id'] for row in preview['candidates']], [rows[0]['id']])
+        with self.assertRaisesRegex(ValueError, '明确确认'):
+            self.manager.remove(self.root, rows[2])
+        self.manager.remove(self.root, {**rows[2], 'confirm': '移出备份 1'})
+        retained, = self.manager.retained_status(self.root)
+        self.assertEqual(retained['id'], rows[2]['id'])
+
     def test_automatic_retention_does_not_move_files_when_physical_disk_is_full(self):
         from types import SimpleNamespace
         rows = [self.capture(hp) for hp in (29,28,27,26)]
@@ -282,6 +403,48 @@ class BackupWorkflowTests(unittest.TestCase):
             self.manager.manage(self.root,{'slot':1,'id':'0'*64,'label':'new'})
         self.assertEqual({str(file):file.read_bytes() for file in self.base.rglob('*') if file.is_file()},before)
 
+    def test_legacy_interrupted_intent_restores_indexes_and_preserves_unbound_sidecar(self):
+        import base64
+        rows, originals = self.interrupted_automatic('finish')
+        scope = self.manager.scope(self.root)
+        journal = scope / 'automatic-retention-pending.json'
+        value = json.loads(journal.read_bytes())
+        legacy = {key: value[key] for key in ('scope', 'id', 'target', 'sha256', 'indexes')}
+        journal.write_bytes(json.dumps({'format': 1, **legacy}).encode())
+        sidecar = (self.base/'backup-recycle'/scope.name/value['target']).with_suffix('.json')
+        sidecar.write_bytes(b'legacy sidecar without a bound digest')
+        self.manager.history(self.root)
+        self.assertFalse(journal.exists())
+        self.assertEqual(sidecar.read_bytes(), b'legacy sidecar without a bound digest')
+        self.assertEqual((scope/(rows[0]['id']+'.zip')).read_bytes(), originals[rows[0]['id']])
+        for name, index in legacy['indexes'].items():
+            if index['original'] is None:
+                self.assertFalse((scope/name).exists())
+            else:
+                self.assertEqual((scope/name).read_bytes(), gzip.decompress(base64.b64decode(index['original'])))
+
+    def test_ambiguous_zip_or_metadata_keeps_all_bytes_on_restart(self):
+        for conflict in ('both', 'digest', 'sidecar'):
+            with self.subTest(conflict=conflict):
+                base = self.base / conflict
+                self.root = base/'saves'
+                self.root.mkdir(parents=True)
+                self.manager = BackupManager(base/'backups', clock=lambda: self.clock, closed_check=lambda: None)
+                self.interrupted_automatic('history')
+                scope = self.manager.scope(self.root)
+                intent = json.loads((scope/'automatic-retention-pending.json').read_bytes())
+                target = base/'backup-recycle'/scope.name/intent['target']
+                if conflict == 'both':
+                    (scope/(intent['id']+'.zip')).write_bytes(target.read_bytes())
+                elif conflict == 'digest':
+                    target.write_bytes(b'changed archive')
+                else:
+                    target.with_suffix('.json').write_bytes(b'changed retention metadata')
+                before = {p: p.read_bytes() for p in base.rglob('*') if p.is_file()}
+                with self.assertRaisesRegex(ValueError, '两端均有副本|已变化|元数据.*冲突'):
+                    self.manager.history(self.root)
+                self.assertEqual({p: p.read_bytes() for p in base.rglob('*') if p.is_file()}, before)
+
     def test_bad_automatic_policy_rebuild_requires_fresh_confirmation_and_keeps_full_original(self):
         self.capture(29);scope=self.manager.scope(self.root);path=scope/'retention-policy.json'
         archives={file.name:file.read_bytes() for file in scope.glob('*.zip')}
@@ -354,8 +517,11 @@ class BackupWorkflowTests(unittest.TestCase):
         self.assertEqual(stage['bytes'], sum(map(len, original.values())))
         self.assertIn('controlled interruption', stage['reason'])
         self.assertTrue(stage['owned'])
-        inspected = flows.inspect_stage(self.manager, self.root, {'file': path.name})
-        self.assertTrue(inspected['verified'])
+        from companion.engine import Catalog
+        catalog = Catalog()
+        with patch('companion.engine.Catalog', side_effect=AssertionError('parsed a second catalog')):
+            inspected = flows.inspect_stage(self.manager, self.root, {'file': path.name}, catalog=catalog)
+            self.assertTrue(inspected['verified'], inspected)
         preview = flows.stage_preview(self.manager, self.root, {'file': path.name})
         with self.assertRaisesRegex(ValueError, '明确确认'):
             flows.retry_stage(self.manager, self.root, {'file': path.name, 'expected': preview['expected']})

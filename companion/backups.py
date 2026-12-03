@@ -20,6 +20,7 @@ import time
 import uuid
 from zipfile import ZipFile, ZIP_DEFLATED, BadZipFile
 
+from .fs_safety import assert_unlinked, durable_write_bytes, durable_write_json, json_bytes, staged_bytes, sync_directory
 from .saves import read_slot, list_slots, read_bundle, read_bundle_data, open_save, validate_hero, validate_location, validate_level, validate_floor_members
 from .backup_archive import read_archive, player_summary, read_records, valid_time, IDENTITY
 
@@ -28,6 +29,8 @@ SAVE_NAME = re.compile(r"(?:game|depth\d+(?:-branch\d+)?)\.dat\Z")
 MAX_TOTAL = 64 * 1024 * 1024
 MAX_STORAGE = 512 * 1024 * 1024
 MAX_HISTORY = 10000
+MAX_STAGE_BYTES = 4 * 1024 * 1024
+MAX_STAGE_RECORDS = 10000
 STAGE_NAME = re.compile(r'\.denghuo-stage-([1-6])-\d+-[0-9a-f]{8}\Z')
 
 
@@ -76,15 +79,7 @@ def snapshot_identity(hashes, slot, format=2):
 
 
 def unlinked(path):
-    path = Path(path)
-    for component in (path, *path.parents):
-        try:
-            attrs = component.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(attrs.st_mode) or getattr(attrs, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
-            raise ValueError("存档或备份路径包含链接，已停止操作")
-    return path
+    return assert_unlinked(path)
 
 
 def game_closed():
@@ -93,12 +88,7 @@ def game_closed():
 
 
 def atomic_json(path, value):
-    temporary = path.with_name(path.name + ".pending")
-    unlinked(path)
-    unlinked(temporary)
-    # Escape even isolated surrogate code points present in a malformed save.
-    temporary.write_text(json.dumps(value, ensure_ascii=True, indent=2), encoding="utf-8")
-    temporary.replace(path)
+    durable_write_json(unlinked(path), value)
 
 
 @dataclass(frozen=True)
@@ -349,7 +339,7 @@ class BackupManager:
         return rows
 
     @library_write
-    def history(self, root, *, discover=True):
+    def history(self, root, *, discover=True, publish=True):
         if isinstance(root, BackupLibrary):
             discover = False
         scope = self.scope(root)
@@ -380,10 +370,11 @@ class BackupManager:
                 except (ValueError, OSError):
                     # An unrecognised/damaged file is not advertised as restorable.
                     continue
-            if changed:
+            if changed and publish:
                 atomic_json(path, rows)
             self.history_notices[str(scope)] = (f'活动历史最多 {MAX_HISTORY} 项；未登记ZIP仍保留原位。已有记录可查看、导出或明确移出，整理后重新读取。' if held else '')
-            self.scanned.add(str(scope))
+            if publish:
+                self.scanned.add(str(scope))
         for row in rows:
             row['metadata_revision'] = backup_metadata_revision(row)
         return rows
@@ -430,16 +421,19 @@ class BackupManager:
         atomic_json(self.scope(root) / 'history.json', rows)
         return existing if existing is not None else rows[-1]
 
-    def selected(self, root, payload, *, discover=True):
+    def selected(self, root, payload, *, discover=True, publish=True):
         slot, identity = payload.get('slot'), payload.get('id')
         if type(slot) is not int or slot not in range(1, 7):
             raise ValueError('槽位不正确')
         # A damaged timeline must never be silently bypassed by a second index.
         events = self.events(root)
-        row = next((r for r in self.history(root, discover=discover) if r['slot'] == slot and r['id'] == identity), None)
+        def find():
+            return next((r for r in self.history(root, discover=discover, publish=publish)
+                         if r['slot'] == slot and r['id'] == identity), None)
+        row = find()
         if row is None and any(r['slot'] == slot and r['id'] == identity for r in events):
             self.scanned.discard(str(self.scope(root)))
-            row = next((r for r in self.history(root, discover=discover) if r['slot'] == slot and r['id'] == identity), None)
+            row = find()
         if row is None:
             raise ValueError('备份不属于当前目录或槽位')
         return row
@@ -514,9 +508,7 @@ class BackupManager:
                 raise ValueError('导入的备份大小不正确')
             scope = self.scope(root)
             scope.mkdir(parents=True, exist_ok=True)
-            incoming = unlinked(scope / ('import-' + uuid.uuid4().hex + '.pending'))
-            try:
-                incoming.write_bytes(raw)
+            with staged_bytes(scope / 'import.zip', raw) as incoming:
                 metadata, contents, game, _ = read_archive(incoming)
                 if retained and retained['slot'] != metadata['slot']:
                     raise ValueError('保留备份的槽位记录与ZIP不一致')
@@ -533,64 +525,37 @@ class BackupManager:
                         for name, data in contents.items():
                             archive.writestr(name, data)
                     read_archive(incoming, slot=metadata['slot'], identity=identity)
+                    with incoming.open('r+b') as stream:
+                        os.fsync(stream.fileno())
+                    if unlinked(target).exists():
+                        raise ValueError('导入期间同名 ZIP 已出现，原件保留，请重试')
                     incoming.replace(target)
+                    sync_directory(scope)
                 else:
                     self.checked_archive(root, identity, metadata['slot'])
                 row = {**player_summary(game, metadata['saved']), 'id': identity, 'slot': metadata['slot'], 'time': self.clock()}
                 row = self.register(root, row, retained=retained, transfer=metadata.get('transfer'), imported=True)
                 self._set_notice(root, f"已导入槽位 {metadata['slot']} 的备份，尚未恢复游戏存档。")
                 return row
-            finally:
-                if incoming.exists():
-                    unlinked(incoming).unlink()
 
     @library_write
     def remove(self, root, payload, *, discover=True):
         """Recoverable removal from the active library; never delete the archive."""
         with self.lock:
-            row = self.selected(root, payload, discover=discover)
+            scope = self.scope(root)
+            indexes = {name: self._index_bytes(scope / name) for name in ('history.json', 'timeline.json')}
+            row = self.selected(root, payload, discover=discover, publish=False)
             if row.get('locked'):
                 raise ValueError('此备份已永久保留，请先取消固定')
-            from .backup_workflows import protected_records
-            if (row['slot'],row['id']) in protected_records(self,root,self.history(root, discover=discover)):
+            from .backup_workflows import protected_records, remove_to_retention
+            rows = self.history(root, discover=discover, publish=False)
+            if (row['slot'],row['id']) in protected_records(self,root,rows):
                 raise ValueError('此备份关联当前可撤回的回档，请先核对撤回记录；尚未移出')
             if payload.get('confirm') != f"移出备份 {row['slot']}":
                 raise ValueError('请明确确认移出备份')
-            scope = self.scope(root)
-            recycle = unlinked(self.directory.parent / 'backup-recycle' / scope.name)
-            recycle.mkdir(parents=True, exist_ok=True)
-            source = unlinked(scope / (row['id'] + '.zip'))
-            target = unlinked(recycle / (row['id'] + '-' + str(time.time_ns()) + '.zip'))
-            rows, events = self.history(root, discover=discover), self.events(root)
-            indexes = {name: unlinked(scope / name).read_bytes() if (scope / name).exists() else None
-                       for name in ('history.json', 'timeline.json')}
-            intent = None
-            if not discover:
-                from .backup_workflows import automatic_remove_intent
-                intent = automatic_remove_intent(self,root,source,target,indexes,row['id'],
-                    {'history.json':[r for r in rows if r['id']!=row['id']],
-                     'timeline.json':[r for r in events if r['id']!=row['id']]})
-            source.replace(target)
-            try:
-                atomic_json(target.with_suffix('.json'), {'id':row['id'], 'slot':row['slot'],
-                            'label':row.get('label',''), 'first_seen':row['time'],
-                            'last_seen':row['last_seen'], 'locked':row.get('locked',False)})
-                atomic_json(scope / 'history.json', [r for r in rows if r['id'] != row['id']])
-                atomic_json(scope / 'timeline.json', [r for r in events if r['id'] != row['id']])
-                if intent is not None:intent.unlink()
-            except OSError:
-                target.replace(source)
-                # Roll back the first index too if the second index could not be published.
-                for name, contents in indexes.items():
-                    path = unlinked(scope / name)
-                    if contents is None:
-                        if path.exists():
-                            path.unlink()
-                    else:
-                        temporary = unlinked(path.with_name(name + '.rollback'))
-                        temporary.write_bytes(contents)
-                        temporary.replace(path)
-                raise
+            after = {'history.json': [r for r in rows if r['id'] != row['id']],
+                     'timeline.json': [r for r in self.events(root) if r['id'] != row['id']]}
+            remove_to_retention(self, root, row, indexes, after)
             self.error = ''
             self._storage_cache = None
             self.scanned.discard(str(scope))
@@ -677,10 +642,12 @@ class BackupManager:
             self._check_history_capacity(root,slot,identity,discover=False)
             if self.storage()+len(raw)>MAX_STORAGE:
                 raise ValueError("备份目录已接近 512 MiB 上限；请核对活动额度、可选自动保留策略和物理空间，已有原件仍保留")
-            pending = unlinked(target.with_suffix(".pending"))
-            pending.write_bytes(raw)
-            check_capture_deadline(deadline)
-            pending.replace(target)
+            with staged_bytes(target, raw) as pending:
+                check_capture_deadline(deadline)
+                if unlinked(target).exists():
+                    raise ValueError('备份发布前同名 ZIP 已出现，原件保留，请重试')
+                pending.replace(target)
+                sync_directory(scope)
             self.checked_archive(root, identity, slot)
         else:
             from .backup_workflows import automatic_headroom
@@ -747,7 +714,7 @@ class BackupManager:
                 }
             except (OSError, ValueError) as exc:
                 global_result.update(state='timeout' if isinstance(exc, TimeoutError) else 'failed', error=str(exc))
-                self.global_health = global_history._health(self, root, 'blocked', error=str(exc))
+                self.set_global_health(root, 'blocked', error=str(exc))
             if on_global_capture is not None:
                 on_global_capture(dict(global_result))
             recovery = self.recovery_status(root)
@@ -757,6 +724,7 @@ class BackupManager:
             check_capture_deadline(deadline)
             slots = list_slots(Path(root))
             pending = []
+            observations = []
             problems = {slot: '有未完成的回档或撤回，最后备份已跳过此槽；请先核对恢复关联'
                         for slot in blocked}
             for slot, problem in problems.items():
@@ -764,9 +732,9 @@ class BackupManager:
             for slot in slots:
                 if slot['id'] in blocked:
                     continue
-                if slot['valid']:
+                if slot['state'] == 'valid':
                     pending.append(slot['id'])
-                elif slot.get('error') and not slot['error'].startswith('空存档'):
+                elif slot['state'] in ('unstable', 'invalid'):
                     # A partially written save may become valid during the bounded retry.
                     pending.append(slot['id'])
                     problems[slot['id']] = slot['error']
@@ -775,6 +743,7 @@ class BackupManager:
                     try:
                         check_capture_deadline(deadline)
                         row = self.capture(root, slot, deadline=deadline)
+                        observations.append({key: row[key] for key in ('id', 'slot', 'time', 'saved', 'depth', 'class', 'version')})
                         captured.append({'slot': slot, 'id': row['id'], 'saved': row['saved']})
                         pending.remove(slot)
                         problems.pop(slot, None)
@@ -785,15 +754,17 @@ class BackupManager:
                         problems[slot] = str(exc)
                 if pending:
                     time.sleep(min(.1, max(0, deadline - time.monotonic())))
+                    if time.monotonic() < deadline:
+                        for observed in list_slots(Path(root)):
+                            if observed['id'] in pending and observed['state'] in ('ended', 'empty'):
+                                pending.remove(observed['id'])
+                                problems.pop(observed['id'], None)
             if captured:
                 self.health_root = str(Path(root))
                 self.last_success = self.clock()
                 self.last_saved = max(row['saved'] for row in captured)
                 rows = self.events(root)
-                history = self.history(root)
-                for row in captured:
-                    saved = next(item for item in history if item['slot'] == row['slot'] and item['id'] == row['id'])
-                    rows.append({key: saved[key] for key in ('id', 'slot', 'time', 'saved', 'depth', 'class', 'version')})
+                rows.extend(observations)
                 # At most six new observations; preserve earlier timeline evidence.
                 if len(rows) > 3000:
                     raise ValueError('备份时间记录已满，最后进度已保存在历史中；请打开存档历史检查')
@@ -858,7 +829,7 @@ class BackupManager:
             try:
                 self.global_health = global_history.capture(self, root)
             except (OSError, ValueError) as exc:
-                self.global_health = global_history._health(self, root, 'blocked', error=str(exc))
+                self.set_global_health(root, 'blocked', error=str(exc))
             try:
                 rows = self.events(root)
                 observations = []
@@ -875,8 +846,8 @@ class BackupManager:
                 for slot in list_slots(Path(root)):
                     if slot['id'] in blocked:
                         continue
-                    if not slot["valid"]:
-                        if slot.get('error') and not slot['error'].startswith('空存档'):
+                    if slot["state"] != "valid":
+                        if slot["state"] in ("unstable", "invalid"):
                             errors.append(f"槽位 {slot['id']}：{slot['error']}")
                             self.slot_health[slot['id']] = {'error': slot['error'], 'saved': 0, 'last_success': 0}
                         continue
@@ -911,6 +882,13 @@ class BackupManager:
                 self.tick_failure = str(exc)
                 if force:
                     raise
+
+    def invalidate_storage_cache(self):
+        self._storage_cache = None
+
+    def set_global_health(self, root, state, **extra):
+        from .global_history import health_record
+        self.global_health = health_record(self, root, state, **extra)
 
     def global_health_status(self, root):
         """Published memory only: never turn UI health polling into file I/O."""
@@ -1180,7 +1158,7 @@ class BackupManager:
             if self._history_repair_guard(root)[0] != guard:
                 raise ValueError('备份或管理记录在保留原件期间变化，请重新预览；尚未恢复历史')
             path = scope / 'history.json'
-            published = json.dumps(rebuilt, ensure_ascii=True, indent=2).replace('\n', os.linesep).encode('utf-8')
+            published = json_bytes(rebuilt)
             try:
                 atomic_json(path, rebuilt)
                 self._history_records(path)
@@ -1224,12 +1202,7 @@ class BackupManager:
             if path.exists():
                 path.unlink()
             return
-        temporary = unlinked(path.with_name(path.name + '.rollback-' + uuid.uuid4().hex))
-        with temporary.open('xb') as stream:
-            stream.write(raw)
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary.replace(path)
+        durable_write_bytes(path, raw)
 
     @library_write
     def repair_timeline(self, root, payload):
@@ -1384,7 +1357,7 @@ class BackupManager:
                         try:
                             records = self.stage_records(stage_root)
                             records[name]['reason'] = ('回档中断，暂存尚未应用：' + str(exc))[:1000]
-                            atomic_json(self.scope(stage_root)/'stages.json', records)
+                            self._write_stage_records(stage_root, records)
                         except (OSError, ValueError):
                             pass  # The conservative pending reason remains on disk.
                 if isinstance(exc, (BadZipFile, KeyError, TypeError, AttributeError, RuntimeError, RecursionError, OverflowError)):
@@ -1394,15 +1367,26 @@ class BackupManager:
                 self._storage_cache = None
                 self._stage_attempt = None
 
+    def _write_stage_records(self, root, records):
+        if len(records) > MAX_STAGE_RECORDS or len(json_bytes(records)) > MAX_STAGE_BYTES:
+            raise ValueError('回档暂存记录已满或超过大小限制；原件仍保留，请先核对空间清单')
+        atomic_json(self.scope(root) / 'stages.json', records)
+
     def stage_records(self, root):
+        records, _ = self._stage_index(root)
+        return records
+
+    def _stage_index(self, root):
         path = unlinked(self.scope(root)/'stages.json')
         if not path.exists():
-            return {}
-        if path.stat().st_size > 4*1024*1024:
+            return {}, None
+        with path.open('rb') as stream:
+            raw = stream.read(MAX_STAGE_BYTES + 1)
+        if len(raw) > MAX_STAGE_BYTES:
             raise ValueError('暂存来源记录过大，原件仍保留')
         try:
-            records = json.loads(path.read_text(encoding='utf-8'))
-            if not isinstance(records, dict) or len(records) > 10000:
+            records = json.loads(raw.decode('utf-8'))
+            if not isinstance(records, dict) or len(records) > MAX_STAGE_RECORDS:
                 raise ValueError()
             for name, row in records.items():
                 match = STAGE_NAME.fullmatch(name)
@@ -1416,7 +1400,7 @@ class BackupManager:
                         or any(not SAVE_NAME.fullmatch(key) or not isinstance(value, str)
                                or not IDENTITY.fullmatch(value) for key, value in row['files'].items())):
                     raise ValueError()
-            return records
+            return records, raw
         except (ValueError, TypeError, AttributeError, RecursionError) as exc:
             raise ValueError('暂存来源记录损坏，保留全部暂存；请先导出原件核对') from exc
 
@@ -1608,14 +1592,28 @@ class BackupManager:
             staging = unlinked(root / f".denghuo-stage-{slot}-{stamp}")
             original = unlinked(root / f".denghuo-before-{slot}-{stamp}")
             before = self.current_summary(root, slot)
-            staging.mkdir()
-            records = self.stage_records(root)
+            records, prior = self._stage_index(root)
+            from . import backup_recovery
+            active_stages = {row.get('incoming') for row in backup_recovery.records(self, root).values()
+                             if row.get('kind') == 'restore'}
+            records = {name: row for name, row in records.items()
+                       if name in active_stages or (root / name).exists()}
+            if staging.name in records or staging.exists():
+                raise ValueError('暂存目录或来源记录已存在，原件保留，请重试')
             records[staging.name] = {'format': 1, 'slot': slot, 'backup_id': identity,
                                     'files': metadata['files'], 'time': self.clock(),
                                     'reason': '上次回档解包、校验或交换未完成；此暂存未应用到活动进度'}
-            if len(records) > 10000:
-                raise ValueError('回档暂存记录已满；原件仍保留，请先核对空间清单')
-            atomic_json(self.scope(root)/'stages.json', records)
+            # Register first so even a process death in mkdir cannot orphan a directory.
+            index = self.scope(root) / 'stages.json'
+            if self._index_bytes(index) != prior:
+                raise ValueError('暂存来源记录在登记前变化，原件保留，请重试')
+            self._write_stage_records(root, records)
+            try:
+                staging.mkdir()
+            except OSError:
+                if self._index_bytes(index) == json_bytes(records):
+                    self._restore_index_bytes(index, prior)
+                raise
             self._stage_attempt = (root, staging.name)
             for name, data in contents.items():
                 (staging / name).write_bytes(data)

@@ -4,12 +4,16 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import os
 import hashlib
 import time
 from pathlib import Path
 import threading
 
-from .backups import atomic_json
+from .backups import atomic_json, unlinked
+from .fs_safety import FileLock, json_bytes, sync_directory
+
+MAX_LAYOUT_BYTES = 8192
 
 
 DEFAULT = {'width': 310, 'height': 300, 'x': None, 'y': None,
@@ -52,9 +56,40 @@ def validate(raw):
     return copy.deepcopy(raw)
 
 
+def _layout_bytes(path):
+    try:
+        with unlinked(path).open('rb') as stream:
+            return stream.read(MAX_LAYOUT_BYTES + 1)
+    except FileNotFoundError:
+        return None
+
+
+def _stream_digest(path, target=None):
+    digest = hashlib.sha256()
+    with unlinked(path).open('rb') as source:
+        while chunk := source.read(65536):
+            digest.update(chunk)
+            if target is not None and target.write(chunk) != len(chunk):
+                raise OSError('布局原件副本未完整写入')
+    return digest.hexdigest()
+
+
+def _preserve_layout(path):
+    expected = _stream_digest(path)
+    preserved = path.with_name(f'companion-window.before-reset-{time.time_ns()}-{expected[:12]}.json')
+    with unlinked(preserved).open('xb') as target:
+        copied = _stream_digest(path, target)
+        target.flush()
+        os.fsync(target.fileno())
+    sync_directory(path.parent)
+    if copied != expected or _stream_digest(preserved) != expected or _stream_digest(path) != expected:
+        raise ValueError('布局在恢复默认期间变化；原件与副本均保留，请重试')
+
+
 class WindowLayout:
     def __init__(self, config):
         self.path = Path(config).with_name('companion-window.json')
+        self.lock_path = self.path.with_suffix('.lock')
         self.values, self.error = copy.deepcopy(DEFAULT), ''
         self.lock, self.pending, self.stop = threading.Lock(), threading.Event(), threading.Event()
         self.idle = threading.Event()
@@ -62,9 +97,12 @@ class WindowLayout:
         self.original = None
         self.reset_requested = False
         try:
-            if self.path.exists():
-                raw = self.path.read_bytes()
-                if len(raw) > 8192:
+            raw = None
+            if self.path.parent.exists():
+                with FileLock(self.lock_path):
+                    raw = _layout_bytes(self.path)
+            if raw is not None:
+                if len(raw) > MAX_LAYOUT_BYTES:
                     raise ValueError('窗口布局文件过大；原件保留')
                 self.values = validate(json.loads(raw))
                 self.original = raw
@@ -90,19 +128,18 @@ class WindowLayout:
                     value = copy.deepcopy(self.values)
                     reset, self.reset_requested = self.reset_requested, False
                 try:
-                    # An unreadable/external layout is preserved; reset/move never deletes it.
-                    current = self.path.read_bytes() if self.path.exists() else None
-                    if reset and current != self.original and current is not None:
-                        preserved = self.path.with_name('companion-window.before-reset-'+str(time.time_ns())+'-'+hashlib.sha256(current).hexdigest()[:12]+'.json')
-                        with preserved.open('xb') as stream: stream.write(current)
-                        if self.path.read_bytes() != current: raise ValueError('布局在恢复默认期间变化；原件与副本均保留，请重试')
-                        self.original = current
-                    if current != self.original:
-                        self.error = '布局文件已被外部修改；本次位置仍保留，原文件未覆盖。'
-                    else:
+                    unlinked(self.path.parent).mkdir(parents=True, exist_ok=True)
+                    with FileLock(self.lock_path):
+                        current = _layout_bytes(self.path)
+                        if current != self.original and (not reset or current is None):
+                            raise ValueError('布局文件已被外部修改；本次位置仍保留，原文件未覆盖。')
+                        if current != self.original:
+                            _preserve_layout(self.path)
                         atomic_json(self.path, value)
-                        self.original = self.path.read_bytes()
-                        self.error = ''
+                        written = json_bytes(value)
+                        if _layout_bytes(self.path) != written:
+                            raise ValueError('布局在保存期间变化，请重新核对')
+                        self.original, self.error = written, ''
                 except (ValueError, OSError) as exc:
                     self.error = '布局尚未保存：' + str(exc)
                     logging.warning(self.error)

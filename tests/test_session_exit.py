@@ -33,6 +33,18 @@ class SessionExitTests(unittest.TestCase):
         self.exit.report(identity, revision, dirty, draft=draft, kind='web', label='完整面板')
         return identity
 
+    def test_incremental_heartbeat_requires_existing_live_full_report_at_same_revision(self):
+        self.assertTrue(self.exit.heartbeat('web-aaaaaaaa', 3)['need_full_draft'])
+        surface = self.web('a', 3, True, {'raw':'手填🕯'})
+        self.now += 8
+        reply = self.exit.heartbeat(surface, 3)
+        self.assertFalse(reply['need_full_draft'])
+        self.assertEqual(reply['exit']['participants'][0]['last_seen'], self.now)
+        self.assertTrue(self.exit.heartbeat(surface, 4)['need_full_draft'])
+        self.assertTrue(self.exit.heartbeat(surface, True)['need_full_draft'])
+        self.exit.unregister(surface, 3, True, draft={'raw':'手填🕯'})
+        self.assertTrue(self.exit.heartbeat(surface, 3)['need_full_draft'])
+
     def test_web_request_waits_for_native_realtime_draft_and_cancel_keeps_session_alive(self):
         delivered = []
         self.exit.register('native', kind='native', label='桌面窗口', notify=delivered.append)

@@ -11,7 +11,7 @@ from urllib.request import Request, urlopen
 from companion import backup_recovery
 from companion.server import Server
 from companion.service import Session
-import test_backup_recovery as fixtures
+from tests import test_backup_recovery as fixtures
 
 
 class InterruptedSwap(BaseException):

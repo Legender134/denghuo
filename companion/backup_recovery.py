@@ -10,6 +10,7 @@ import stat
 import uuid
 
 from . import backups as storage
+from .fs_safety import durable_write_bytes
 from .backup_archive import IDENTITY, valid_time
 
 INDEX = 'restores-pending.json'
@@ -129,15 +130,8 @@ def _write(manager, root, rows):
     if len(raw) > MAX_INDEX:
         raise ValueError('回档恢复关联超过安全容量，尚未交换；全部原件保留')
     path = storage.unlinked(manager.scope(root) / INDEX)
-    temporary = storage.unlinked(path.with_name(INDEX + '.pending'))
-    if temporary.exists() and (not temporary.is_file() or temporary.stat().st_nlink > 1):
-        raise ValueError('回档恢复临时记录无法安全写入，尚未交换')
     path.parent.mkdir(parents=True, exist_ok=True)
-    with temporary.open('wb') as stream:
-        stream.write(raw)
-        stream.flush()
-        os.fsync(stream.fileno())
-    temporary.replace(path)
+    durable_write_bytes(path, raw)
     if path.read_bytes() != raw or records(manager, root) != rows:
         raise ValueError('回档恢复关联未完整保存，尚未交换；全部原件保留')
 
@@ -342,6 +336,17 @@ def _finish(manager, root, row):
     rows = records(manager, root)
     if rows.get(str(row['slot'])) != row:
         raise ValueError('恢复关联已变化，未结束记录')
+    # restore, undo and explicit recovery hold the library writer lock. Keep
+    # the operation retryable until the consumed stage registration is gone.
+    if row['kind'] == 'restore':
+        stage = storage.unlinked(Path(root) / row['incoming'])
+        try:
+            stage.stat()
+        except FileNotFoundError:
+            owners = manager.stage_records(root)
+            if stage.name in owners:
+                del owners[stage.name]
+                manager._write_stage_records(root, owners)
     del rows[str(row['slot'])]
     _write(manager, root, rows)
 
@@ -414,7 +419,7 @@ def execute(manager, root, payload):
     _drive(manager, root, row, choice['choice'])
     manager.last_tick = 0
     manager.slot_health.pop(row['slot'], None)
-    manager._storage_cache = None
+    manager.invalidate_storage_cache()
     message = ('已结束提交记录，当前进度未修改。' if choice['choice'] == 'finish' else
                '已恢复操作开始前的进度，准备目标与原有撤回关系保留。' if choice['choice'] == 'cancel' else
                '恢复操作已完成，所有原进度副本保留。')

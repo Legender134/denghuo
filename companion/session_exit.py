@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import copy
-from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -14,7 +13,8 @@ import threading
 import time
 import uuid
 
-from .backups import atomic_json, unlinked
+from .backups import unlinked
+from .fs_safety import FileLock, durable_write_json, exclusive_create_bytes, json_bytes, sync_directory
 
 SURFACE = re.compile(r'(?:native(?:[-_][a-z0-9]{1,48})?|web-[a-f0-9]{8,64})\Z')
 DRAFT_ID = re.compile(r'[a-f0-9]{32}\Z')
@@ -28,6 +28,21 @@ MAX_RECOVERY_RECORDS = 200
 MAX_RECOVERY_BYTES = 64 * 1024 * 1024
 ONLINE_SECONDS = 12
 CLEAN_LEASE_SECONDS = 120
+
+
+def atomic_json(path, value):
+    if value.get('kind') != 'denghuo-recovery-checkpoint':
+        durable_write_json(unlinked(path), value)
+        return
+    # This named sibling is itself a recoverable record, even after a partial write.
+    # Its selector and the write_text fault boundary are part of the journal format.
+    pending = unlinked(path.with_name(path.name + '.pending'))
+    pending.touch(exist_ok=False)
+    pending.write_text(json.dumps(value, ensure_ascii=True, indent=2), encoding='utf-8')
+    with pending.open('r+b') as stream:
+        os.fsync(stream.fileno())
+    pending.replace(unlinked(path))
+    sync_directory(path.parent)
 
 
 def bounded_text(value, maximum, label):
@@ -283,8 +298,8 @@ class ExitDraftStore:
                 unlinked(self.directory).mkdir(parents=True, exist_ok=True)
                 # Exclusive creation closes the cross-process check/write race.
                 path = unlinked(self.directory / (addition['id'] + '.json'))
-                with path.open('xb') as stream:
-                    stream.write(json.dumps(addition, ensure_ascii=True, indent=2).encode())
+                exclusive_create_bytes(path, json.dumps(addition, ensure_ascii=True, indent=2).encode())
+                sync_directory(self.directory.parent)
             return {'id': stored_id, 'message': message,
                     'loaded': False, 'calculated': False, 'applied': False}
 
@@ -322,39 +337,11 @@ class ExitRecoveryJournal:
     def identity(self, surface_id, session_id=None):
         return hashlib.sha256(((session_id or self.session_id) + '\0' + surface_id).encode()).hexdigest()[:32]
 
-    @contextmanager
     def _storage_lock(self):
-        # One OS lock serializes checkpoint/archive CAS across assistant processes.
-        # The OS releases it on a crash; the small lock file can safely stay in place.
         directory = unlinked(self.directory)
         directory.mkdir(parents=True, exist_ok=True)
-        with unlinked(directory / '.lock').open('a+b') as stream:
-            deadline = time.monotonic() + 1
-            while True:
-                try:
-                    stream.seek(0)
-                    if os.name == 'nt':
-                        import msvcrt
-                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        import fcntl
-                        fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise ValueError('自动草稿正在由另一个窗口处理，请稍后重试')
-                    time.sleep(.02)
-            try:
-                if stream.seek(0, 2) == 0:
-                    stream.write(b'\0')
-                    stream.flush()
-                yield
-            finally:
-                stream.seek(0)
-                if os.name == 'nt':
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        return FileLock(unlinked(directory / '.lock'), timeout=1.0,
+                        busy_message='自动草稿正在由另一个窗口处理，请稍后重试')
 
     def _path(self, identity):
         # A selector distinguishes interrupted bytes from the committed sibling.
@@ -399,6 +386,10 @@ class ExitRecoveryJournal:
         _, original = self._path(identity)
         raw = self._raw(identity)
         return self._parse(original, raw), raw
+
+    def read_checkpoint(self, identity):
+        with self.lock:
+            return self._read(identity)
 
     def _parse(self, original, raw):
         try:
@@ -459,7 +450,7 @@ class ExitRecoveryJournal:
                 'label': '自动保留 · ' + label[:110], 'saved': time.time(), 'draft': draft, 'lifecycle': 'active'}
             value = {'format': 1, 'kind': 'denghuo-recovery-checkpoint', 'session_id': self.session_id,
                      'revision': revision, 'record': checked_saved_draft(record, identity)}
-            size = len(json.dumps(value, ensure_ascii=True, indent=2).replace('\n', os.linesep).encode('utf-8'))
+            size = len(json_bytes(value))
             directory = unlinked(self.directory)
             directory.mkdir(parents=True, exist_ok=True)
             files = self._files()
@@ -471,7 +462,7 @@ class ExitRecoveryJournal:
             written, raw = self._read(identity)
             if written != value:
                 raise ValueError('自动草稿写入核验未完成，原件保留；请明确保存当前窗口的草稿副本')
-            self.fingerprints[identity] = (signature, hashlib.sha256(raw).hexdigest())
+            self.fingerprints[identity] = (signature, hashlib.sha256(raw).hexdigest(), (revision, kind, label))
             return True
 
     def verify_checkpoint(self, surface_id, revision, dirty, draft, kind, label):
@@ -483,11 +474,13 @@ class ExitRecoveryJournal:
                 raise ValueError('自动草稿有中断副本，原件保留；请重新核对')
             if not dirty and not path.exists():
                 return False
-            signature = json.dumps([revision, draft, kind, label], ensure_ascii=True, sort_keys=True)
             known = self.fingerprints.get(identity)
-            if not dirty or not known or known[0] != signature:
+            if not dirty or not known or known[2] != (revision, kind, label):
                 raise ValueError('自动草稿落盘副本已变化，原件保留；请明确保存当前窗口的草稿副本')
-            _, raw = self._read(identity)
+            if draft is not None and known[0] != json.dumps([revision, draft, kind, label], ensure_ascii=True, sort_keys=True):
+                raise ValueError('自动草稿内容与已确认版本不一致；原件保留')
+            # The digest covers the exact file that passed full validation at checkpoint time.
+            raw = self._raw(identity)
             if hashlib.sha256(raw).hexdigest() != known[1]:
                 raise ValueError('自动草稿落盘副本已变化，原件保留；请明确保存当前窗口的草稿副本')
             return True
@@ -636,13 +629,8 @@ class ExitRecoveryJournal:
             directory.mkdir(parents=True, exist_ok=True)
             self._write_original(directory / (stored + '.raw'), raw)
             self._write_original(directory / (stored + '.json'), json.dumps(value, ensure_ascii=True).encode())
-            if os.name != 'nt':
-                for synced in (directory, directory.parent):
-                    descriptor = os.open(synced, os.O_RDONLY | os.O_DIRECTORY)
-                    try:
-                        os.fsync(descriptor)
-                    finally:
-                        os.close(descriptor)
+            sync_directory(directory)
+            sync_directory(directory.parent)
             checked, copied = self.read_preserved(stored)
             if checked != value or copied != raw:
                 raise ValueError('原始副本尚未核对，活动原件保留')
@@ -654,25 +642,99 @@ class ExitRecoveryJournal:
                     'raw_original': True, 'path': str(directory / (stored + '.raw')),
                     'bytes': len(raw), 'sha256': digest, 'applied': False}
 
+    @staticmethod
+    def _archive_id(identity, revision):
+        # A committed checkpoint and its interrupted sibling can contain identical bytes.
+        return hashlib.sha256(f'denghuo-archive\0{identity}\0{revision}'.encode()).hexdigest()[:32]
+
+    def archived_receipt(self, identity, expected_revision):
+        """Recover the receipt if the process died after consuming the checkpoint."""
+        if (not isinstance(identity, str) or not DRAFT_ID.fullmatch(identity.removesuffix('.pending'))
+                or not isinstance(expected_revision, str) or not re.fullmatch('[0-9a-f]{64}', expected_revision)):
+            return None
+        stored = self._archive_id(identity, expected_revision)
+        with self.saved_drafts.lock:
+            if not unlinked(self.saved_drafts.directory / (stored + '.json')).exists():
+                return None
+            # The lifecycle sidecar binds the archived bytes after the source is gone.
+            if not unlinked(self.saved_drafts.directory / (stored + '.state.json')).is_file():
+                raise ValueError('归档副本缺少字节核对记录，请重新核对')
+            record, raw = self.saved_drafts._read(stored)
+            state = self.saved_drafts._lifecycle(stored, record, raw)
+            if record.get('lifecycle') != 'archived' or state['state'] != 'archived':
+                raise ValueError('已发布副本的归档状态已变化，请重新核对')
+            return {'id': stored, **state, 'applied': False}
+
     def archive(self, identity, expected_revision):
         with self.lock, self._storage_lock():
-            value, raw = self._read(identity)
+            try:
+                value, raw = self._read(identity)
+            except FileNotFoundError:
+                receipt = self.archived_receipt(identity, expected_revision)
+                if receipt is None:
+                    raise
+                return receipt
             if not identity.endswith('.pending') and self._active_checkpoint(value):
                 raise ValueError('这是当前窗口的自动副本，请先保存或明确处理当前草稿')
             if hashlib.sha256(raw).hexdigest() != expected_revision:
                 raise ValueError('自动草稿已更新，请重新读取列表；双方内容仍保留')
-            # Preserve a durable, independently identified copy before consuming a checkpoint.
-            record = {**value['record'], 'id': uuid.uuid4().hex, 'lifecycle': 'archived'}
-            saved = self.saved_drafts.import_record(record)
-            if not self.saved_drafts.same_content(self.saved_drafts.load(saved['id']), record):
-                raise ValueError('归档副本尚未核对，自动草稿原件保留')
-            if not identity.endswith('.pending') and self._active_checkpoint(value):
-                raise ValueError('原窗口已重新连接；归档副本与当前自动草稿都已保留，请重新读取列表')
-            path, _ = self._path(identity)
-            if hashlib.sha256(path.read_bytes()).hexdigest() != expected_revision:
-                raise ValueError('归档期间自动草稿已更新；旧内容已另行归档，新原件保留，请重新读取')
-            path.unlink()
-            return {'id': saved['id'], **self.saved_drafts.lifecycle(saved['id']), 'applied': False}
+            stored = self._archive_id(identity, expected_revision)
+            record = {**value['record'], 'format': 2, 'id': stored, 'lifecycle': 'archived'}
+            with self.saved_drafts.lock:
+                destination = unlinked(self.saved_drafts.directory / (stored + '.json'))
+                expected_record = json.dumps(record, sort_keys=True)
+
+                def checked_state():
+                    published, archived_bytes = self.saved_drafts._read(stored)
+                    if json.dumps(published, sort_keys=True) != expected_record:
+                        raise ValueError('归档身份已有不同内容，归档与自动草稿双方保留')
+                    state = self.saved_drafts._lifecycle(stored, published, archived_bytes)
+                    if state['state'] != 'archived':
+                        raise ValueError('已发布副本的归档状态已变化，自动草稿原件保留')
+                    return state
+
+                sidecar = unlinked(destination.with_suffix('.state.json'))
+                if destination.exists():
+                    existing = self._bounded_bytes(destination, MAX_DRAFT_FILE)
+                    try:
+                        json.loads(existing)
+                    except (ValueError, RecursionError):
+                        encoded = json.dumps(record, ensure_ascii=True, indent=2).encode()
+                        # A sidecar, if present, must still authorize these exact
+                        # archived bytes. A reactivated or conflicting copy wins.
+                        if self.saved_drafts._lifecycle(stored, record, encoded)['state'] != 'archived':
+                            raise ValueError('已发布副本的归档状态已变化，自动草稿原件保留')
+
+                        # The non-hardlink fallback may have died mid-write. Keep its
+                        # exact bytes outside the active list before retrying publication.
+                        retained = destination.with_name(f'{stored}.partial-{uuid.uuid4().hex}.raw')
+                        destination.rename(unlinked(retained))
+                        sync_directory(destination.parent)
+                        if self._bounded_bytes(retained, MAX_DRAFT_FILE) != existing:
+                            raise ValueError('归档残件在隔离期间变化，残件与自动草稿均保留')
+                    else:
+                        checked_state()
+                saved = self.saved_drafts.import_record(record)
+                if saved['id'] != stored:
+                    raise ValueError('归档副本尚未核对，自动草稿原件保留')
+                state = checked_state()
+                if not sidecar.exists():
+                    self.saved_drafts.set_lifecycle(stored, 'archived', state['state_revision'])
+                    state = checked_state()
+                if os.name == 'posix':
+                    # A previous exclusive creator may have died between its write and fsync.
+                    with destination.open('rb') as stream:
+                        os.fsync(stream.fileno())
+                    sync_directory(destination.parent)
+                    sync_directory(destination.parent.parent)
+                if not identity.endswith('.pending') and self._active_checkpoint(value):
+                    raise ValueError('原窗口已重新连接；归档副本与当前自动草稿都已保留，请重新读取列表')
+                path, _ = self._path(identity)
+                if self._raw(identity) != raw or checked_state() != state:
+                    raise ValueError('归档期间自动草稿已更新或归档状态变化；双方原件保留，请重新读取')
+                path.unlink()
+                sync_directory(path.parent)
+                return {'id': stored, **state, 'applied': False}
 
 
 class ExitCoordinator:
@@ -693,16 +755,25 @@ class ExitCoordinator:
         self._persistence_idle = threading.Event()
         self._persistence_idle.set()
         self._sequence = 0
+        self._finalize_thread = None
 
     def flush_checkpoints(self, timeout=5):
         """Wait a bounded time for queued preservation, without claiming success."""
         return self._persistence_idle.wait(timeout)
 
+    def wait_finalize(self, timeout=5):
+        """Wait for any running exit-finalization thread to settle before cleanup."""
+        with self.lock:
+            thread = self._finalize_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout)
+        return thread is None or not thread.is_alive()
+
     def _job(self, surface, *, request_id=None, decision=None, offline=False, verify_only=False):
         self._sequence += 1
         return {'surface': surface, 'version': surface['version'], 'sequence': self._sequence,
                 'surface_id': surface['surface_id'], 'revision': surface['revision'],
-                'dirty': surface['dirty'], 'draft': copy.deepcopy(surface['draft']),
+                'dirty': surface['dirty'], 'draft': None if verify_only else copy.deepcopy(surface['draft']),
                 'kind': surface['kind'], 'label': surface['label'],
                 'request_id': request_id, 'decision': decision, 'offline': offline, 'verify_only': verify_only,
                 'done': threading.Event(), 'error': None, 'saved': None}
@@ -857,6 +928,18 @@ class ExitCoordinator:
                     surface['label'] = label
             return self.status()
 
+    def heartbeat(self, surface_id, revision):
+        with self.lock:
+            surface = self.surfaces.get(self._identity(surface_id))
+            if (not surface or surface['kind'] != 'web' or surface['closed'] or surface['draft'] is None
+                    or type(revision) is not int or revision != surface['revision']):
+                return {'exit': self.status(), 'need_full_draft': True}
+            surface['last_seen'] = self.clock()
+            # Continue checking the journal on disk even with a matching browser receipt.
+            if self.phase not in ('backing-up', 'finished') and not surface['ack']:
+                self._schedule_checkpoint(surface)
+            return {'exit': self.status(), 'need_full_draft': False}
+
     def report(self, surface_id, revision, dirty, *, draft=None, label=None, kind='web'):
         if type(revision) is not int or not 0 <= revision <= 2 ** 53 or type(dirty) is not bool:
             raise ValueError('草稿版本或修改状态不正确')
@@ -998,7 +1081,8 @@ class ExitCoordinator:
         if all(surface['ack'] is not None for surface in self.surfaces.values()):
             self.phase = 'backing-up'
             # Finalization runs off the HTTP/UI thread. No further editing is accepted.
-            threading.Thread(target=self._finalize, name='exit-finalize', daemon=True).start()
+            self._finalize_thread = threading.Thread(target=self._finalize, name='exit-finalize', daemon=True)
+            self._finalize_thread.start()
 
     def _finalize(self):
         try:

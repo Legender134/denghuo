@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import contextmanager
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
 import json
 import hashlib
 import logging
@@ -18,66 +18,13 @@ import uuid
 from types import SimpleNamespace
 
 from .engine import Catalog, CLASSES, analyze, number
-from .saves import EndedRun, SaveError, default_root, list_slots, read_slot
+from .saves import EndedRun, SaveError, default_root, list_slots, read_slot, valid_slot
 from .rules import NumericRules
 from .paths import ROOT, data_directory
+from .play_state import SettingsConflict
 
-CST = timezone(timedelta(hours=8))
-DEFAULTS = {"save_root": str(default_root()), "slot": "auto", "mode": "save", "reveal": False,
-            "always_on_top": False, "stop_at": "", "startup_surface": "native", "backup_root": ""}
-
-
-class SettingsConflict(ValueError):
-    """The saved connection changed after a browser form was loaded."""
-
-
-def validate_settings(patch, *, require_existing_root=True):
-    if not isinstance(patch, dict) or set(patch) - set(DEFAULTS):
-        raise ValueError("包含不支持的设置")
-    clean = {}
-    for key, value in patch.items():
-        if key == "backup_root":
-            from .backup_destination import normalize_root
-            clean[key] = normalize_root(value)
-        elif key == "save_root":
-            if not isinstance(value, str) or not value.strip() or len(value) > 1000:
-                raise ValueError("请输入存档目录")
-            path = Path(value.strip()).expanduser()
-            standard = path.resolve() == Path(DEFAULTS['save_root']).resolve()
-            if require_existing_root and not path.is_dir() and (not standard or path.exists()):
-                raise ValueError("存档目录不存在")
-            if path.name.startswith("game") and (path / "game.dat").exists():
-                path = path.parent
-            clean[key] = str(path.resolve())
-        elif key == "slot":
-            if value != "auto" and (type(value) is not int or value not in range(1, 7)):
-                raise ValueError("槽位必须是自动或 1–6")
-            clean[key] = value
-        elif key == "mode":
-            if value not in ("save", "manual"):
-                raise ValueError("不支持的模式")
-            clean[key] = value
-        elif key == "startup_surface":
-            if value not in ("panel", "native"):
-                raise ValueError("请选择完整面板或桌面窗口作为启动入口")
-            clean[key] = value
-        elif key in ("reveal", "always_on_top"):
-            if not isinstance(value, bool):
-                raise ValueError("开关值必须是布尔值")
-            clean[key] = value
-        elif key == "stop_at":
-            if not isinstance(value, str):
-                raise ValueError("截止时间格式不正确")
-            if value:
-                try:
-                    parsed = datetime.fromisoformat(value)
-                except ValueError as exc:
-                    raise ValueError("截止时间格式不正确") from exc
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=CST)
-                value = parsed.astimezone(CST).isoformat()
-            clean[key] = value
-    return clean
+from .settings_store import CST, DEFAULTS, SettingsStore, validate_settings
+from .exit_lifecycle import ExitLifecycle, lifecycle_attribute
 
 
 def manual_game(payload):
@@ -128,34 +75,40 @@ def manual_game(payload):
 
 
 class Session:
+    _shutdown_requested = lifecycle_attribute('requested')
+    _shutdown_lock = lifecycle_attribute('lock')
+    _shutdown_done = lifecycle_attribute('done')
+    _shutdown_thread = lifecycle_attribute('thread')
+    _shutdown_deadline = lifecycle_attribute('deadline')
+    _shutdown_result = lifecycle_attribute('result')
+    _shutdown_capture_result = lifecycle_attribute('capture_result')
+    _shutdown_backup_result = lifecycle_attribute('backup_result')
+    _shutdown_receipt_thread = lifecycle_attribute('receipt_thread')
+    _shutdown_receipt_done = lifecycle_attribute('receipt_done')
+    _shutdown_receipt_error = lifecycle_attribute('receipt_error')
+    _shutdown_captured = lifecycle_attribute('captured')
+    _shutdown_global_result = lifecycle_attribute('global_result')
+    _backup_shutdown_started = lifecycle_attribute('started')
+
     def __init__(self, config_path=None, catalog=None):
         self.catalog = catalog or Catalog()
+        self._rules_lock = threading.Lock()
         self._rules = None
+        self._values = None
         self._knowledge = None
         self._play_preferences = None
         self.config_path = config_path or data_directory() / 'settings.json'
         self.lock = threading.RLock()
         # Long operations share this gate; published state never waits on it.
         self._backup_io_lock = threading.RLock()
+        self.migration_export_previews = {}
         self._backup_busy = 0
         self._backup_health_cache = None
         self._refresh_serial = 0
         self._refresh_pending = False
-        self._shutdown_requested = threading.Event()
         self.stop = threading.Event()
-        self._shutdown_lock = threading.RLock()
-        self._shutdown_done = threading.Event()
-        self._shutdown_thread = None
-        self._shutdown_deadline = None
-        self._shutdown_result = None
-        self._shutdown_capture_result = None
-        self._shutdown_backup_result = None
-        self._shutdown_receipt_thread = None
-        self._shutdown_receipt_done = threading.Event()
-        self._shutdown_receipt_error = ''
-        self._shutdown_captured = []
-        self._shutdown_global_result = None
-        self._backup_shutdown_started = False
+        self.exit_lifecycle = ExitLifecycle(self.config_path.parent / 'last-exit.json',
+                                           self._backup_io_lock, self._exit_backup_context)
         self._consumed_stop_at = None
         from .session_exit import ExitCoordinator, ExitDraftStore, ExitRecoveryJournal
         self.exit_drafts = ExitDraftStore(self.config_path.parent / 'exit-drafts')
@@ -164,30 +117,15 @@ class Session:
         self.exit_coordinator = ExitCoordinator(self.prepare_shutdown, self.save_exit_draft,
             on_finished=self._exit_finished, checkpoint=self.exit_recovery.checkpoint,
             verify_checkpoint=self.exit_recovery.verify_checkpoint)
-        self.settings = dict(DEFAULTS)
+        self.settings_store = SettingsStore(self.config_path)
         self.settings_revision = uuid.uuid4().hex
-        self.config_error = ""
-        self.configuration_notice = ""
-        self._settings_disk_fingerprint = None
         try:
             count = len(self.exit_recovery.list())
             self.draft_recovery_notice = (f'找到 {count} 份之前或其他会话自动保留的未完成输入；'
                 '请从未完成草稿列表核对、明确载入或归档。' if count else '')
         except (ValueError, OSError):
             self.draft_recovery_notice = '自动保留的草稿暂时无法读取，原件仍保留；请在未完成草稿列表核对。'
-        try:
-            receipt_path = self.config_path.parent / 'last-exit.json'
-            with receipt_path.open('rb') as stream:
-                receipt_raw = stream.read(32769)
-            if len(receipt_raw) > 32768:
-                raise ValueError('退出记录过大')
-            receipt = json.loads(receipt_raw)
-            if receipt.get('format') == 1 and receipt.get('backup', {}).get('ok') is False:
-                self.configuration_notice = '上次结束时的最后一次备份未完成。已有备份与活动存档原件仍保留；请检查存档历史和备份状态。'
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, AttributeError, RecursionError):
-            logging.warning('Last exit record could not be read; original retained')
+        self.configuration_notice = self.exit_lifecycle.previous_notice()
         try:
             with (self.config_path.parent / 'migration.json').open('rb') as stream:
                 migration_raw = stream.read(262145)
@@ -217,23 +155,7 @@ class Session:
             logging.warning('Migration report could not be read; original retained')
             notice = '旧版迁移记录暂时无法读取，原件仍保留；请核对未完成草稿是否已带入。'
             self.configuration_notice = ' '.join(filter(None, (self.configuration_notice, notice)))
-        try:
-            # An offline/moved saved directory must never select another run.
-            with self.config_path.open("rb") as stream:
-                raw = stream.read(65537)
-            self._settings_disk_fingerprint = self._settings_fingerprint(raw)
-            if len(raw) > 65536:
-                raise ValueError("设置文件过大")
-            self.settings.update(validate_settings(json.loads(raw.decode("utf-8-sig")), require_existing_root=False))
-        except FileNotFoundError:
-            pass
-        except (OSError, ValueError, RecursionError):
-            self.config_error = "助手设置无法读取，已暂停自动读档。请在「连接设置」中确认存档目录和槽位后保存；原配置会先备份。"
-        # Manual input belongs to one session; there is nothing to resume after exit.
-        self.settings["mode"] = "save"
-        # A previously finished session must not immediately close the next launch.
-        if self.settings["stop_at"] and datetime.fromisoformat(self.settings["stop_at"]).timestamp() <= time.time():
-            self.settings["stop_at"] = ""
+        self.settings, self.config_error = self.settings_store.load()
         # Remember every observed root even after changing mode or selected slot.
         self._observed_progress_roots = set()
         self.data = None
@@ -314,8 +236,9 @@ class Session:
         if include_archived:
             rows += self.exit_recovery.list_preserved()
         count = sum(bool(row.get('recovery')) for row in rows)
-        self.draft_recovery_notice = (f'找到 {count} 份自动保留的未完成输入；'
-            '请从未完成草稿列表核对、明确载入或归档。' if count else '')
+        with self.lock:
+            self.draft_recovery_notice = (f'找到 {count} 份自动保留的未完成输入；'
+                '请从未完成草稿列表核对、明确载入或归档。' if count else '')
         return sorted(rows, key=lambda row: row['saved'], reverse=True)
 
     def load_exit_draft(self, identity, expected_revision=None):
@@ -332,12 +255,20 @@ class Session:
             if state != 'archived':
                 raise ValueError('自动保留副本尚未归档；可明确载入或归档保留原始内容')
             return self.exit_recovery.archive(identity, expected_revision)
+        if state == 'archived':
+            receipt = self.exit_recovery.archived_receipt(identity, expected_revision)
+            if receipt is not None:
+                return receipt
         return self.exit_drafts.set_lifecycle(identity, state, expected_revision)
 
     def exit_action(self, payload):
         if not isinstance(payload, dict):
             raise ValueError('退出请求格式不正确')
         action, surface = payload.get('action'), payload.get('surface_id')
+        if action == 'heartbeat':
+            if not isinstance(surface, str) or not surface.startswith('web-'):
+                raise ValueError('网页窗口身份不正确')
+            return self.exit_coordinator.heartbeat(surface, payload.get('revision'))
         if action == 'report':
             if payload.get('kind', 'web') != 'web' or not isinstance(surface, str) or not surface.startswith('web-'):
                 raise ValueError('网页窗口身份不正确')
@@ -394,103 +325,31 @@ class Session:
                 and str(root.resolve()) not in self._observed_progress_roots
                 and not root.exists())
 
+    def _exit_backup_context(self, deadline):
+        if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            return None
+        try:
+            root, error, manager = self.settings['save_root'], self.config_error, self.backups
+            state = SimpleNamespace(settings=dict(self.settings), active_slot=self.active_slot,
+                                    _observed_progress_roots=set(self._observed_progress_roots))
+        finally:
+            self.lock.release()
+        return root, error, manager, Session._default_save_wait_is_new(state, root)
+
     def _record_shutdown_capture(self, row):
-        with self._shutdown_lock:
-            if self._shutdown_backup_result is None and time.monotonic() < self._shutdown_deadline:
-                self._shutdown_captured.append(copy.deepcopy(row))
+        self.exit_lifecycle.record_capture(row)
 
     def _record_shutdown_global_capture(self, result):
-        with self._shutdown_lock:
-            if self._shutdown_backup_result is None and time.monotonic() < self._shutdown_deadline:
-                self._shutdown_global_result = copy.deepcopy(result)
+        self.exit_lifecycle.record_global_capture(result)
 
     def _capture_for_shutdown(self, deadline):
-        result = None
-        try:
-            if not self._backup_io_lock.acquire(timeout=max(0, deadline - time.monotonic())):
-                return
-            try:
-                if not self.lock.acquire(timeout=max(0, deadline - time.monotonic())):
-                    return
-                try:
-                    root, config_error, manager = self.settings['save_root'], self.config_error, self.backups
-                    state = SimpleNamespace(settings=dict(self.settings), active_slot=self.active_slot,
-                        _observed_progress_roots=set(self._observed_progress_roots))
-                finally:
-                    self.lock.release()
-                allow_missing_default = Session._default_save_wait_is_new(state, root)
-                result = ({'ok': False, 'state': 'configuration-error', 'captured': [],
-                           'error': '最后一次备份未完成：连接设置尚未修复；已有原件仍保留。'}
-                          if config_error else manager.final_capture(root, deadline,
-                              allow_missing_default=allow_missing_default,
-                              on_capture=self._record_shutdown_capture,
-                              on_global_capture=self._record_shutdown_global_capture))
-            finally:
-                self._backup_io_lock.release()
-        except Exception:
-            logging.exception('Final backup capture failed')
-            with self._shutdown_lock:
-                captured = copy.deepcopy(self._shutdown_captured)
-                global_result = copy.deepcopy(self._shutdown_global_result)
-            result = {'ok': False, 'state': 'partial' if captured or global_result and global_result.get('raw_retained') else 'failed', 'captured': captured,
-                      'global_progress': global_result,
-                      'error': '最后一次备份未完成；已有备份与活动存档原件仍保留。'}
-        finally:
-            with self._shutdown_lock:
-                if result is not None and self._shutdown_backup_result is None and time.monotonic() < deadline:
-                    self._shutdown_capture_result = result
-            self._shutdown_done.set()
+        self.exit_lifecycle.capture_for_shutdown(deadline)
 
     def _write_shutdown_receipt(self, result):
-        from .backups import atomic_json, unlinked
-        try:
-            unlinked(self.config_path.parent).mkdir(parents=True, exist_ok=True)
-            atomic_json(self.config_path.parent / 'last-exit.json',
-                        {'format': 1, 'finished': time.time(), 'backup': result})
-        except (OSError, ValueError):
-            with self._shutdown_lock:
-                self._shutdown_receipt_error = '退出检查记录无法写入；请查看本次运行日志。'
-            logging.exception('Could not record last exit backup result')
-        finally:
-            self._shutdown_receipt_done.set()
+        self.exit_lifecycle.write_receipt(result)
 
     def prepare_shutdown(self, timeout=3):
-        """Bound the waiting time even if a filesystem call cannot return promptly."""
-        deadline = time.monotonic() + min(3, max(0, timeout))
-        self._shutdown_requested.set()
-        self._backup_shutdown_started = True
-        with self._shutdown_lock:
-            if self._shutdown_thread is None:
-                self._shutdown_deadline = deadline
-                self._shutdown_thread = threading.Thread(target=self._capture_for_shutdown,
-                    args=(deadline,), name='last-save-capture', daemon=True)
-                self._shutdown_thread.start()
-            deadline = min(deadline, self._shutdown_deadline)
-            if self._shutdown_result is not None:
-                return copy.deepcopy(self._shutdown_result)
-        self._shutdown_done.wait(max(0, deadline - time.monotonic()))
-        with self._shutdown_lock:
-            if self._shutdown_backup_result is None:
-                captured = copy.deepcopy(self._shutdown_captured)
-                global_result = copy.deepcopy(self._shutdown_global_result)
-                self._shutdown_backup_result = self._shutdown_capture_result or {
-                    'ok': False, 'state': 'partial' if captured or global_result and global_result.get('raw_retained') else 'timeout',
-                    'captured': captured, 'global_progress': global_result,
-                    'error': '最后一次备份检查未能在结束前完成；未列为已完成的槽位与全局进度结果尚未确认。已有备份与活动存档原件仍保留；下次启动助手后，请检查存档历史与备份状态。'}
-            if self._shutdown_receipt_thread is None:
-                self._shutdown_receipt_thread = threading.Thread(target=self._write_shutdown_receipt,
-                    args=(copy.deepcopy(self._shutdown_backup_result),), name='last-exit-receipt', daemon=True)
-                self._shutdown_receipt_thread.start()
-        self._shutdown_receipt_done.wait(max(0, deadline - time.monotonic()))
-        with self._shutdown_lock:
-            if self._shutdown_result is None:
-                result = copy.deepcopy(self._shutdown_backup_result)
-                if not self._shutdown_receipt_done.is_set():
-                    result['receipt_error'] = '退出检查记录尚未确认写入；已有原件仍保留，请在下次启动后核对备份状态。'
-                elif self._shutdown_receipt_error:
-                    result['receipt_error'] = self._shutdown_receipt_error
-                self._shutdown_result = result
-            return copy.deepcopy(self._shutdown_result)
+        return self.exit_lifecycle.prepare_shutdown(timeout)
 
     def _exit_finished(self, result):
         # Give live surfaces time to show the result; persisted receipt covers the next launch.
@@ -580,17 +439,16 @@ class Session:
             health = context.backups.health_status(context.settings['save_root'], context.active_slot)
             with self.lock:
                 if self._context_current(context):
-                    self._backup_health_cache = (self._health_key(context), time.time(), copy.deepcopy(health))
-                    return self._waiting_health(health, context.waiting_for_save)
-                return self._cached_backup_health()
+                    self._backup_health_cache = (self._health_key(context), time.time(), health)
+                    health = self._waiting_health(health, context.waiting_for_save)
+                else:
+                    health = self._cached_backup_health()
+            return copy.deepcopy(health)
 
     @staticmethod
     def _waiting_health(health, waiting):
-        health = copy.deepcopy(health)
         if waiting and health['state'] in ('blocked', 'protected', 'waiting') and not health['error']:
-            health['state'] = 'waiting'
-            health['saved'] = 0
-            health['last_save_protected'] = False
+            return {**health, 'state': 'waiting', 'saved': 0, 'last_save_protected': False}
         return health
 
     def _backup_context_state(self):
@@ -612,7 +470,7 @@ class Session:
     def _cached_backup_health(self):
         context = self._backup_context_state()
         cached = self._backup_health_cache
-        health = (copy.deepcopy(cached[2]) if cached and cached[0] == self._health_key(context) else
+        health = (dict(cached[2]) if cached and cached[0] == self._health_key(context) else
             {'state': 'unknown', 'error': '', 'last_success': 0, 'saved': 0, 'slot': self.active_slot,
              'last_save_protected': False, 'other_errors': ''})
         # These memory-only flags can retract protection, never establish it.
@@ -637,7 +495,7 @@ class Session:
         return health
 
     @contextmanager
-    def _backup_io(self):
+    def backup_io(self):
         # Never acquire this gate or a manager while holding the published-state lock.
         with self._backup_io_lock:
             with self.lock:
@@ -649,7 +507,7 @@ class Session:
                     self._backup_busy -= 1
 
     @contextmanager
-    def _backup_operation(self, *, mutating=False):
+    def backup_operation(self, *, mutating=False):
         with self._backup_io():
             with self.lock:
                 if mutating and (self._shutdown_requested.is_set() or self.stop.is_set()):
@@ -659,12 +517,18 @@ class Session:
                 context.backup_enabled = context.backups.enabled
                 yield context
 
-    def _check_settings_commit(self, context):
+    def check_settings_commit(self, context):
         with self.lock:
             if self._shutdown_requested.is_set() or self.stop.is_set():
                 raise ValueError('助手正在结束，尚未发布本次设置或备份目的地切换')
             if not self._context_current(context):
                 raise SettingsConflict('连接设置已变化，请重新载入已保存设置后预览')
+
+    _backup_io = backup_io
+
+    _backup_operation = backup_operation
+
+    _check_settings_commit = check_settings_commit
 
     def _configuration_write_uncertain(self):
         message = '设置文件在提交或回滚期间被其他程序更改，或回滚尚未完成；未强制覆盖新字节，请重新载入连接设置并核对保留副本。'
@@ -677,133 +541,45 @@ class Session:
             self._refresh_pending = False
         return message
 
+    _settings_fingerprint = staticmethod(SettingsStore.fingerprint)
+
+    @property
+    def _settings_disk_fingerprint(self):
+        return self.settings_store.disk_fingerprint
+
+    @_settings_disk_fingerprint.setter
+    def _settings_disk_fingerprint(self, value):
+        self.settings_store.disk_fingerprint = value
+
+    def _settings_storage_lock(self):
+        return self.settings_store.storage_lock()
+
     def _persist_settings(self, updated, context, publish, *, recovery=False):
         with self._settings_storage_lock():
             self._persist_settings_locked(updated, context, publish, recovery=recovery)
 
-    @staticmethod
-    def _settings_fingerprint(raw):
-        # Valid configuration bytes are fully covered. Oversized invalid files
-        # retain their bounded startup prefix; explicit repair backs up the full file.
-        return hashlib.sha256(raw[:65537]).digest() if raw is not None else None
-
-    @contextmanager
-    def _settings_storage_lock(self):
-        from .backups import unlinked
-        unlinked(self.config_path.parent).mkdir(exist_ok=True, parents=True)
-        target = self.config_path.with_name(self.config_path.name + '.lock')
-        with unlinked(target).open('a+b') as stream:
-            try:
-                stream.seek(0)
-                if os.name == 'nt':
-                    import msvcrt
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise SettingsConflict('另一个助手正在保存或重新读取连接设置，请稍后重试；当前草稿仍保留。') from exc
-            try:
-                if stream.seek(0, 2) == 0:
-                    stream.write(b'\0')
-                    stream.flush()
-                yield
-            finally:
-                stream.seek(0)
-                if os.name == 'nt':
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
-
     def _persist_settings_locked(self, updated, context, publish, *, recovery=False):
-        """Prepare outside the state lock and roll back only bytes owned by this write."""
-        from .backups import unlinked
-        def read():
-            try:
-                with unlinked(self.config_path).open('rb') as stream:
-                    raw = stream.read() if recovery else stream.read(65537)
-                if not recovery and len(raw) > 65536:
-                    raise SettingsConflict('设置文件过大或在保存期间变化，原件仍保留')
-                return raw
-            except FileNotFoundError:
-                return None
-        def retain(raw, kind):
-            if raw is not None:
-                target = self.config_path.with_name(f'{self.config_path.stem}.{kind}-{uuid.uuid4().hex}.json')
-                with unlinked(target).open('xb') as stream:
-                    stream.write(raw)
-                return target
-        def digest(raw):
-            return hashlib.sha256(raw).digest() if raw is not None else None
-        self._check_settings_commit(context)
-        unlinked(self.config_path.parent).mkdir(exist_ok=True, parents=True)
-        original = read()
-        if self._settings_fingerprint(original) != self._settings_disk_fingerprint:
-            raise SettingsConflict('磁盘上的连接设置已被另一个助手或程序更新，尚未覆盖；草稿仍保留，请点击「重新载入已保存设置」后核对。')
-        submitted = json.dumps(updated, ensure_ascii=False, indent=2).encode('utf-8')
-        temporary = self.config_path.with_name(f'{self.config_path.name}.{uuid.uuid4().hex}.pending')
-        with unlinked(temporary).open('xb') as stream:
-            stream.write(submitted)
-        try:
-            backup = retain(original, 'recovery') if recovery else None
-        except OSError as exc:
-            raise ValueError('原配置备份失败，尚未覆盖。请检查设置目录的访问权限。') from exc
-        self._check_settings_commit(context)
-        if digest(read()) != digest(original):
-            raise SettingsConflict('设置文件已被其他程序更改，尚未覆盖；请重新载入并核对原件')
-        self._check_settings_commit(context)
-        try:
-            temporary.replace(self.config_path)
-            if digest(read()) != digest(submitted):
-                raise SettingsConflict('设置文件在提交期间被其他程序更改，尚未发布；原件仍保留')
-            with self.lock:
-                self._check_settings_commit(context)
-                publish(backup)
-                self._settings_disk_fingerprint = self._settings_fingerprint(submitted)
-        except Exception as exc:
-            try:
-                current = read()
-                if digest(current) != digest(original) and digest(current) == digest(submitted):
-                    retain(submitted, 'cancelled')
-                    if original is None:
-                        # This exact file was created by this cancelled operation.
-                        if digest(read()) == digest(submitted):
-                            unlinked(self.config_path).unlink()
-                    else:
-                        rollback = retain(original, 'rollback')
-                        if digest(read()) == digest(submitted):
-                            rollback.replace(self.config_path)
-                uncertain = digest(read()) != digest(original)
-                if uncertain:
-                    retain(original, 'prior')
-                    retain(submitted, 'cancelled')
-            except (OSError, ValueError) as rollback_error:
-                try:
-                    retain(original, 'prior')
-                    retain(submitted, 'cancelled')
-                except (OSError, ValueError):
-                    logging.exception('Could not preserve configuration transaction copies')
-                raise SettingsConflict(self._configuration_write_uncertain()) from rollback_error
-            if uncertain:
-                raise SettingsConflict(self._configuration_write_uncertain()) from exc
-            raise
+        self.settings_store.persist_locked(updated, publish, state_lock=self.lock,
+            check_current=lambda: self._check_settings_commit(context),
+            on_uncertain=self._configuration_write_uncertain, recovery=recovery)
+
+    def _load_rules(self):
+        with self._rules_lock:
+            if self._rules is None:
+                from .values import PlayerValues
+                rules = NumericRules(self.catalog)
+                self._values = PlayerValues(rules)
+                self._rules = rules
 
     @property
     def rules(self):
-        with self.lock:
-            rules = self._rules
-        if rules is None:
-            candidate = NumericRules(self.catalog)
-            with self.lock:
-                if self._rules is None:
-                    self._rules = candidate
-                rules = self._rules
-        return rules
+        self._load_rules()
+        return self._rules
 
     @property
     def values(self):
-        from .values import PlayerValues
-        return PlayerValues(self.rules)
+        self._load_rules()
+        return self._values
 
     def check_backup_context(self, context):
         if not isinstance(context, str) or context != self.backup_context:
@@ -886,7 +662,7 @@ class Session:
                         'context': context.backup_context, 'target_root': root}
             result = global_history.restore(context.backups, root, reference, payload,
                 lambda: self._check_settings_commit(context))
-            context.backups.global_health = global_history._health(context.backups, root, 'working',
+            context.backups.set_global_health(root, 'working',
                 error='全局恢复已完成，正在等待自动历史重新核对。')
             return {**result, 'context': context.backup_context}
 
@@ -986,7 +762,7 @@ class Session:
             if payload.get('action') in ('restore', 'undo') and 'expected_current' not in payload:
                 phrase = '恢复' if payload['action'] == 'restore' else '撤回'
                 raise ValueError(f'请先重新预览当前进度，再确认{phrase}')
-            self.backups._storage_cache = None
+            self.backups.invalidate_storage_cache()
             if payload.get('action') == 'recovery_execute':
                 pass  # The exact preview and explicit choice were checked above.
             elif payload.get("action") == "enable":
@@ -1048,7 +824,7 @@ class Session:
             root = self.settings['save_root']
             self.check_backup_context(context if action == 'import' else payload.get('context'))
             if action == 'import':
-                self.backups._storage_cache = None
+                self.backups.invalidate_storage_cache()
                 return self.backups.import_archive(root, payload)
             if action == 'export':
                 return self.backups.export(root, payload)
@@ -1092,14 +868,14 @@ class Session:
             root = self.settings['save_root']
             manager = self.backups
             if action == 'storage':
-                result = flows.storage_inventory(manager, root)
+                result = flows.storage_inventory(manager, root, catalog=self.catalog)
             elif action == 'stage-inspect':
-                result = flows.inspect_stage(manager, root, payload)
+                result = flows.inspect_stage(manager, root, payload, catalog=self.catalog)
             elif action == 'stage-preview':
-                result = flows.stage_preview(manager, root, payload)
+                result = flows.stage_preview(manager, root, payload, catalog=self.catalog)
             elif action == 'stage-retry':
-                result = flows.retry_stage(manager, root, payload)
-                manager._storage_cache = None
+                result = flows.retry_stage(manager, root, payload, catalog=self.catalog)
+                manager.invalidate_storage_cache()
             elif action == 'open-storage':
                 result = flows.open_storage(manager, root, payload)
             elif action == 'export-preview':
@@ -1110,7 +886,7 @@ class Session:
                 result = flows.import_preview(manager, root, raw)
             elif action == 'batch-import':
                 result = flows.import_batch(manager, root, raw, payload.get('expected'), payload.get('selected'), payload.get('confirmed'))
-                manager._storage_cache = None
+                manager.invalidate_storage_cache()
             elif action == 'retention-preview':
                 result = flows.retention_preview(manager, root, payload)
             elif action == 'automatic-preview':
@@ -1123,14 +899,14 @@ class Session:
                 result = flows.automatic_save(manager, root, payload, enabled=action=='automatic-enable')
             elif action == 'archive-retention':
                 result = flows.archive_retention(manager, root, payload)
-                manager._storage_cache = None
+                manager.invalidate_storage_cache()
             elif action == 'reclaim-preview':
-                result = flows.reclaim_preview(manager, root, payload)
+                result = flows.reclaim_preview(manager, root, payload, catalog=self.catalog)
             elif action == 'reclaim-export':
-                result = flows.reclaim_export(manager, root, payload)
+                result = flows.reclaim_export(manager, root, payload, catalog=self.catalog)
             elif action == 'reclaim-execute':
-                result = flows.reclaim_execute(manager, root, payload)
-                manager._storage_cache = None
+                result = flows.reclaim_execute(manager, root, payload, catalog=self.catalog)
+                manager.invalidate_storage_cache()
             elif action == 'preserved-export':
                 return flows.export_preserved(manager, root, payload)
             else:
@@ -1146,7 +922,6 @@ class Session:
 
     def reload_settings(self, *, expected_revision=None):
         """Explicitly adopt saved settings, without writing or applying a form draft."""
-        from .backups import unlinked
         from .backup_destination import manager_for
         with self._backup_io(), self._settings_storage_lock():
             with self.lock:
@@ -1154,27 +929,9 @@ class Session:
                 if expected_revision is not None and expected_revision != self.settings_revision:
                     raise SettingsConflict('读取期间连接设置已变化，草稿仍保留，请重新读取并核对。')
             self._check_settings_commit(context)
-            def read():
-                try:
-                    with unlinked(self.config_path).open('rb') as stream:
-                        return stream.read(65537)
-                except FileNotFoundError:
-                    return None
-            raw = read()
-            if raw is None and self._settings_disk_fingerprint is not None:
-                raise SettingsConflict('已保存的配置文件被移除，尚未改用默认设置；请核对原配置。')
-            try:
-                if raw is not None and len(raw) > 65536:
-                    raise ValueError('设置文件过大')
-                updated = {**DEFAULTS, **validate_settings(json.loads(raw.decode('utf-8-sig')),
-                    require_existing_root=False)} if raw is not None else dict(DEFAULTS)
-            except (ValueError, RecursionError) as exc:
-                raise ValueError('磁盘上的连接设置无法读取，当前草稿和原配置仍保留；请核对配置文件后重试。') from exc
-            updated['mode'] = 'save'
-            if updated['stop_at'] and datetime.fromisoformat(updated['stop_at']).timestamp() <= time.time():
-                updated['stop_at'] = ''
+            raw, updated = self.settings_store.read_saved()
             manager = manager_for(self.config_path, updated['backup_root'])
-            if read() != raw:
+            if self.settings_store.read_bytes() != raw:
                 raise SettingsConflict('配置文件在读取期间变化，尚未载入；请重试并核对。')
             with self.lock:
                 self._check_settings_commit(context)
@@ -1364,6 +1121,11 @@ class Session:
             return
         try:
             game, level, modified, warning = read_slot(root, state.active_slot)
+            current = valid_slot(root, state.active_slot, game, modified)
+            state.slots = sorted([row for row in state.slots if row['id'] != state.active_slot] + [current],
+                                 key=lambda row: row['id'])
+            if not valid:
+                state._observed_progress_roots.add(str(root.resolve()))
             # A game's hero file and depth file are written consecutively.
             # Hash both files: cloud copies can preserve timestamps, and a map
             # can arrive after the hero file without its timestamp changing.
@@ -1389,6 +1151,10 @@ class Session:
                 state._run_identity, state._run_duration = identity, duration
             state.warning = " ".join(text for text in (warning, state.data["compatibility_warning"]) if text)
         except (SaveError, OSError, TypeError, ValueError, KeyError, OverflowError, RecursionError) as exc:
+            if isinstance(exc, SaveError):
+                for row in state.slots:
+                    if row['id'] == state.active_slot:
+                        row.update(state=exc.state, valid=False, error=str(exc))
             if isinstance(exc, EndedRun):
                 state._run_identity = state._run_duration = state._history_state = None
                 state.history = []
@@ -1409,9 +1175,8 @@ class Session:
             delta = current["hero"]["hp"] - previous["hero"]["hp"]
             if delta:
                 events.append(f"生命 {delta:+g} → {current['hero']['hp']:g}")
-        for text in events:
-            self.history.insert(0, {"time": self.modified, "text": text})
-        self.history = self.history[:40]
+        new_events = [{"time": self.modified, "text": text} for text in reversed(events)]
+        self.history = (new_events + self.history)[:40]
 
     def snapshot(self):
         from .inventory_inspection import snapshot_token
@@ -1419,33 +1184,34 @@ class Session:
         update_state = self.updates.snapshot(exit_state)
         with self.lock:
             age = max(0, time.time() - self.modified) if self.modified else None
-            return copy.deepcopy({"data": self.data, "slots": self.slots, "settings": self.settings,
-                                  "inventory_snapshot": snapshot_token(self),
-                                  "snapshot_content": (self._fingerprint[3].hex() if self.settings['mode'] == 'save'
-                                      and self.data and not self.error and self._fingerprint and len(self._fingerprint) > 3 else None),
-                                  "settings_revision": self.settings_revision,
-                                  "error": self.error, "warning": self.warning, "modified": self.modified,
-                                  "waiting_for_save": self.waiting_for_save,
-                                  "configuration_notice": self.configuration_notice,
-                                  "draft_recovery_notice": self.draft_recovery_notice,
-                                  "age_seconds": age, "stale": age is None or age > 60 or self._refresh_pending,
-                                  'refresh_pending': self._refresh_pending,
-                                  "active_slot": self.active_slot, "revision": self.revision,
-                                  "run_id": (hashlib.sha256(repr((self.start_time, self._run_generation,
-                                                self._run_identity)).encode('utf-8')).hexdigest()[:24]
-                                             if self._run_identity is not None else None),
-                                  "now": time.time(), "started": self.start_time, "history": self.history,
-                                  "catalog_version": self.catalog.data["version"], "catalog_count": len(self.catalog.entries),
-                                  'panel_reuse': True,
-                                  'manager_reuse': self.manager_available,
-                                  'workspace_revision': self._knowledge.generation if self._knowledge is not None else 0,
-                                  'play_revision': self._play_preferences.generation if self._play_preferences is not None else 0,
-                                  'ui_capabilities': self.ui_capabilities,
-                                  'backup_health': self._cached_backup_health(),
-                                  'backup_context': self.backup_context,
-                                  "exit": exit_state,
-                                  "update": update_state,
-                                  "stopped": self.stop.is_set()})
+            state = {
+                "data": self.data, "slots": self.slots, "settings": self.settings,
+                "inventory_snapshot": snapshot_token(self),
+                "snapshot_content": (self._fingerprint[3].hex() if self.settings['mode'] == 'save'
+                    and self.data and not self.error and self._fingerprint and len(self._fingerprint) > 3 else None),
+                "settings_revision": self.settings_revision,
+                "error": self.error, "warning": self.warning, "modified": self.modified,
+                "waiting_for_save": self.waiting_for_save, "configuration_notice": self.configuration_notice,
+                "draft_recovery_notice": self.draft_recovery_notice,
+                "age_seconds": age, "stale": age is None or age > 60 or self._refresh_pending,
+                "refresh_pending": self._refresh_pending,
+                "active_slot": self.active_slot, "revision": self.revision,
+                "slot_state": ('valid' if self.data is not None else
+                               next((row.get('state') for row in self.slots if row['id'] == self.active_slot), None))
+                    if self.settings['mode'] == 'save' else None,
+                "run_id": (hashlib.sha256(repr((self.start_time, self._run_generation,
+                    self._run_identity)).encode('utf-8')).hexdigest()[:24] if self._run_identity is not None else None),
+                "now": time.time(), "started": self.start_time, "history": self.history,
+                "catalog_version": self.catalog.data["version"], "catalog_count": len(self.catalog.entries),
+                "panel_reuse": True, "manager_reuse": self.manager_available,
+                "workspace_revision": self._knowledge.generation if self._knowledge is not None else 0,
+                "play_revision": self._play_preferences.generation if self._play_preferences is not None else 0,
+                "ui_capabilities": self.ui_capabilities, "backup_health": self._cached_backup_health(),
+                "backup_context": self.backup_context, "exit": exit_state, "update": update_state,
+                "stopped": self.stop.is_set(),
+            }
+        # Published collections are replaced as a unit; readers own their returned copy.
+        return copy.deepcopy(state)
 
     def run(self):
         while not self.stop.is_set():
@@ -1453,10 +1219,19 @@ class Session:
                 self.panel.tick()
             except Exception:
                 logging.exception("Panel opening failed; save monitoring continues")
+            poll_context = None
             try:
                 with self.lock:
                     poll_context = self._backup_context_state()
                 self.refresh()
+            except Exception:
+                logging.exception("Save polling failed")
+                with self.lock:
+                    if poll_context is not None and self._context_current(poll_context):
+                        self.data = None
+                        self._fingerprint = None
+                        self.error = "读取遇到异常，将自动重试。可在「帮助与排查」查看本次运行日志和排查摘要。"
+            try:
                 with self._backup_operation() as context:
                     if not self.config_error and not self._shutdown_requested.is_set():
                         context.backups.tick(context.settings['save_root'])
@@ -1465,10 +1240,5 @@ class Session:
                             if self._context_current(context):
                                 self._backup_health_cache = (self._health_key(context), time.time(), health)
             except Exception:
-                logging.exception("Save polling failed")
-                with self.lock:
-                    if self._context_current(poll_context):
-                        self.data = None
-                        self._fingerprint = None
-                        self.error = "读取遇到异常，将自动重试。可在「帮助与排查」查看本次运行日志和排查摘要。"
+                logging.exception("Backup monitoring failed; retrying on next tick")
             self.stop.wait(2)

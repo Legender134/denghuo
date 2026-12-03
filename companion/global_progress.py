@@ -6,7 +6,6 @@ objects are instantiated, statistics edited, or version inferred from a slot.
 """
 from __future__ import annotations
 
-from contextlib import contextmanager
 import gzip
 import hashlib
 from io import BytesIO
@@ -19,6 +18,7 @@ import uuid
 import zlib
 
 from .backups import unlinked
+from .fs_safety import FileLock, staged_bytes, sync_directory
 from .saves import MAX_BYTES, bundle_integer, bundle_float, invalid_constant, file_stamp
 
 FILES = ('badges.dat', 'rankings.dat')
@@ -29,45 +29,12 @@ INDEX = 'global-progress-pending.json'
 RECORD_CLASS = 'com.shatteredpixel.shatteredpixeldungeon.Rankings$Record'
 
 
-@contextmanager
 def _transaction_lock(manager, root):
-    """Serialize this two-file transaction across local assistant processes.
-
-    The OS releases the lock on process death, so an interrupted import can be
-    recovered without deleting a guessed stale lock or touching game files.
-    """
     scope = unlinked(manager.scope(root))
     scope.mkdir(parents=True, exist_ok=True)
-    path = unlinked(scope / 'global-progress.lock')
-    try:
-        stream = path.open('x+b')
-    except FileExistsError:
-        attrs = path.stat()
-        if not stat.S_ISREG(attrs.st_mode) or attrs.st_nlink != 1 or attrs.st_size > 1:
-            raise ValueError('全局进度协调文件不安全，尚未写入')
-        stream = path.open('r+b')
-    with stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode) or os.fstat(stream.fileno()).st_nlink != 1:
-            raise ValueError('全局进度协调文件不安全，尚未写入')
-        try:
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise ValueError('另一个助手正在处理全局进度，请稍后重新预览') from exc
-        try:
-            if not path.stat().st_size:
-                stream.write(b'\0'); stream.flush(); os.fsync(stream.fileno())
-            yield
-        finally:
-            stream.seek(0)
-            if os.name == 'nt':
-                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+    return FileLock(unlinked(scope / 'global-progress.lock'),
+                    busy_message='另一个助手正在处理全局进度，请稍后重新预览',
+                    unsafe_message='全局进度协调文件不安全，尚未写入')
 
 
 def digest(raw):
@@ -270,6 +237,7 @@ def inspect(contents):
 
 
 def _write_new(path, raw):
+    # These exact staging names are recovery evidence and have their own reader.
     with unlinked(path).open('xb') as stream:
         if stream.write(raw) != len(raw):
             raise OSError('全局进度副本写入不完整')
@@ -285,12 +253,12 @@ def _journal(manager, root, value):
     raw = encode(value)
     # Each transaction has an independent retained journal, including completed ones.
     archive = unlinked(scope / value['id'] / 'journal.json')
-    temporary = archive.with_name('journal.' + uuid.uuid4().hex + '.json')
-    _write_new(temporary, raw)
-    temporary.replace(archive)
-    temporary = scope / (INDEX + '.' + uuid.uuid4().hex)
-    _write_new(temporary, raw)
-    unlinked(temporary).replace(unlinked(scope / INDEX))
+    for path in (archive, unlinked(scope / INDEX)):
+        with staged_bytes(path, raw) as pending:
+            if read(pending) != raw:
+                raise ValueError('全局进度保留副本校验失败')
+            pending.replace(path)
+            sync_directory(path.parent)
 
 
 def _temporary_directory(root, row):

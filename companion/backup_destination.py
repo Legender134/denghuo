@@ -13,7 +13,9 @@ import stat
 import uuid
 
 from .backup_archive import IDENTITY, read_archive
-from .backups import BackupLibrary, BackupManager, MAX_HISTORY, MAX_STORAGE, MAX_TOTAL, atomic_json, unlinked
+from .fs_safety import json_bytes
+from .backups import (BackupLibrary, BackupManager, MAX_HISTORY, MAX_STAGE_BYTES, MAX_STAGE_RECORDS,
+                      MAX_STORAGE, MAX_TOTAL, atomic_json, unlinked)
 
 CONTAINERS = ('backups', 'backup-recycle', 'backup-quarantine')
 LIBRARY = re.compile(r'[0-9a-f]{24}\Z')
@@ -251,6 +253,12 @@ def _index_merge(relative, source, target):
             if key in value and value[key] != row:
                 raise ValueError('目标暂存来源冲突，尚未复制；原件仍保留')
             value[key] = row
+        if len(value) > MAX_STAGE_RECORDS:
+            raise ValueError('合并后的暂存来源记录超过数量限制，尚未复制；原件仍保留')
+        raw = json_bytes(value)
+        if len(raw) > MAX_STAGE_BYTES:
+            raise ValueError('合并后的暂存来源记录超过 4 MiB，尚未复制；原件仍保留')
+        return raw
     elif name == 'retention-policy.json':
         # Authorization remains bound to the target's own library/destination.
         # The source original stays in its previous location; never merge consent.

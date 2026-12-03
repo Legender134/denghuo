@@ -96,7 +96,7 @@ class ServiceR8WorkflowTests(unittest.TestCase):
                        'expected': 'original-preview', 'confirmed': True, 'confirm': 'explicit phrase'}
             with self.subTest(action=action), patch.object(flows, name, return_value={'verified': True}) as route:
                 result = session.backup_workflow(action, payload)
-                route.assert_called_once_with(session.backups, session.settings['save_root'], payload)
+                route.assert_called_once_with(session.backups, session.settings['save_root'], payload, catalog=session.catalog)
                 self.assertEqual(result['context'], session.backup_context)
                 with self.assertRaises(ValueError):
                     session.backup_workflow(action, {**payload, 'context': 'old-profile'})

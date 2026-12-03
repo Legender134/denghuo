@@ -10,7 +10,7 @@ import uuid
 from companion import backup_destination as destinations
 from companion import backup_recovery as recovery
 from companion.backups import BackupLibrary, atomic_json
-from test_backup_recovery import manager, setup_case
+from tests.test_backup_recovery import manager, setup_case
 
 
 class BackupRecoveryDestinationTests(unittest.TestCase):

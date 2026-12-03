@@ -85,6 +85,50 @@ class ServiceLivenessTests(unittest.TestCase):
         (folder / 'game.dat').write_text(json.dumps(game))
         (folder / 'depth2.dat').write_text(json.dumps({'level': level}))
 
+    def test_new_save_after_slot_listing_replaces_ended_or_missing_row(self):
+        from companion.saves import list_slots
+        self.session.settings['slot'] = 1
+        path = self.root / 'game1' / 'game.dat'
+        path.parent.mkdir()
+        for previous in ('ended', 'missing'):
+            if previous == 'ended':
+                path.write_bytes(b'\x01')
+            else:
+                path.unlink()
+            def new_game(root):
+                rows = list_slots(root)
+                self.assertEqual([row['state'] for row in rows], ['ended'] if previous == 'ended' else [])
+                self.write_save(hp=17)
+                return rows
+            with patch('companion.service.list_slots', side_effect=new_game):
+                self.session.refresh()
+            snapshot = self.session.snapshot()
+            self.assertEqual(snapshot['data']['hero']['hp'], 17)
+            self.assertEqual(snapshot['slot_state'], 'valid')
+            row, = snapshot['slots']
+            self.assertEqual(row, list_slots(self.root)[0])
+            self.assertEqual(row['modified'], snapshot['modified'])
+            self.assertTrue(row['valid'])
+            self.assertEqual((row['state'],row['hero_class'],row['hp']), ('valid','MAGE',17))
+            self.assertNotIn('error', row)
+
+    def test_backup_health_failure_preserves_snapshot_and_next_tick_retries(self):
+        self.write_save()
+        self.session.refresh()
+        snapshot, fingerprint = self.session.data, self.session._fingerprint
+        with (
+            patch.object(self.session, 'refresh'),
+            patch.object(self.session.backups, 'tick'),
+            patch.object(self.session.backups, 'health_status', side_effect=[RuntimeError('health'), {}]) as health,
+            patch.object(self.session.stop, 'wait', side_effect=lambda _: self.session.stop.set() if health.call_count==2 else None),
+            self.assertLogs(level='ERROR'),
+        ):
+            self.session.run()
+        self.assertEqual(health.call_count, 2)
+        self.assertIs(self.session.data, snapshot)
+        self.assertEqual(self.session._fingerprint, fingerprint)
+        self.assertEqual(self.session.data['hero']['hp'], 20)
+
     def test_snapshot_never_calls_health_or_storage(self):
         with patch.object(self.session.backups, 'health_status', side_effect=AssertionError('snapshot touched disk')):
             self.assert_snapshot_returns()
@@ -101,7 +145,8 @@ class ServiceLivenessTests(unittest.TestCase):
         health = self.assert_snapshot_returns()['backup_health']
         self.assertTrue(health['last_save_protected'], health)
         self.assertFalse(health['error'])
-        self.assertIn('槽位 1', health['other_errors'])
+        self.assertFalse(health['other_errors'])
+        self.assertEqual(self.session.snapshot()['slots'][0]['state'], 'ended')
         self.assertNotIn('槽位 2', health['other_errors'])
         self.session.backups.tick_failure = '当前目录检查失败'
         health = self.assert_snapshot_returns()['backup_health']
@@ -169,6 +214,81 @@ class ServiceLivenessTests(unittest.TestCase):
                     self.assertTrue(done.wait(2))
                     self.assertEqual(errors, [])
                     self.assertIs(getattr(self.session, attribute), rows[0])
+
+    def test_concurrent_first_rules_and_values_share_one_parse_and_one_evaluator(self):
+        from companion.rules import NumericRules
+        from companion.values import PlayerValues
+        attributes = ['rules', 'values'] * 3
+        start = threading.Barrier(len(attributes) + 1)
+        entered, release, wait = self.gate()
+        def read(attribute):
+            start.wait(3)
+            return getattr(self.session, attribute)
+        def parse(catalog):
+            wait()
+            return NumericRules(catalog)
+        with patch('companion.service.NumericRules', side_effect=parse) as rules, \
+                patch('companion.values.PlayerValues', wraps=PlayerValues) as values:
+            readers = [self.background(lambda key=key: read(key), key) for key in attributes]
+            start.wait(3)
+            self.assertTrue(entered.wait(2))
+            self.assert_snapshot_returns()
+            release.set()
+            for key, (done, result, errors) in zip(attributes, readers):
+                self.assertTrue(done.wait(3))
+                self.assertEqual(errors, [])
+                self.assertIs(result[0], getattr(self.session, key))
+            rules.assert_called_once_with(self.catalog)
+            values.assert_called_once_with(self.session.rules)
+            self.assertIs(self.session.values.rules, self.session.rules)
+
+    def test_concurrent_draft_lists_read_outside_lock_and_publish_notice_under_lock(self):
+        arrived = threading.Barrier(3)
+        def recovered():
+            arrived.wait(3)
+            return [{'saved': 2, 'recovery': True}]
+        with patch.object(self.session.exit_recovery, 'list', side_effect=recovered), \
+                patch.object(self.session.exit_drafts, 'list', return_value=[{'saved': 1}]):
+            with self.session.lock:
+                readers = [self.background(self.session.list_exit_drafts, 'draft-list') for _ in range(2)]
+                arrived.wait(3)
+                for done, _, _ in readers:
+                    self.assertFalse(done.wait(.05))
+                self.assertEqual(self.session.snapshot()['draft_recovery_notice'], '')
+            for done, rows, errors in readers:
+                self.assertTrue(done.wait(2))
+                self.assertEqual(errors, [])
+                self.assertEqual([row['saved'] for row in rows[0]], [2, 1])
+            self.assertIn('1 份', self.session.snapshot()['draft_recovery_notice'])
+
+    def test_refresh_can_publish_while_previous_snapshot_is_being_copied(self):
+        import copy
+        self.write_save(hp=20)
+        self.session.refresh()
+        before = self.session.snapshot()
+        entered, release, wait = self.gate()
+        deep_copy = copy.deepcopy
+        def copying(value, *args):
+            if isinstance(value, dict) and 'inventory_snapshot' in value:
+                wait()
+            return deep_copy(value, *args)
+        with patch('companion.service.copy.deepcopy', side_effect=copying):
+            reader, rows, errors = self.background(self.session.snapshot, 'snapshot-copy')
+            self.assertTrue(entered.wait(2))
+            self.write_save(hp=14)
+            writer, _, failures = self.background(self.session.refresh, 'next-refresh')
+            self.assertTrue(writer.wait(2), 'refresh waited for copying the previous snapshot')
+            self.assertEqual(failures, [])
+            release.set()
+            self.assertTrue(reader.wait(2))
+            self.assertEqual(errors, [])
+        for key in ('data', 'history', 'slots', 'settings', 'revision', 'inventory_snapshot'):
+            self.assertEqual(rows[0][key], before[key], key)
+        rows[0]['settings'].clear()
+        current = self.session.snapshot()
+        self.assertEqual(current['data']['hero']['hp'], 14)
+        self.assertEqual(current['settings'], before['settings'])
+        self.assertIn('生命', current['history'][0]['text'])
 
     def test_old_refresh_cannot_publish_after_settings_change(self):
         from companion.service import list_slots

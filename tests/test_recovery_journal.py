@@ -475,6 +475,112 @@ except ValueError as exc:
         archived,=j.saved_drafts.list(include_archived=True)
         self.assertEqual(j.saved_drafts.load(archived['id'])['draft'],j.load(row['id'])['draft'])
 
+    def test_archive_retries_after_source_unlink_failure_reuse_one_verified_archive_per_branch(self):
+        writer = self.journal()
+        writer.checkpoint('web-aaaaaaaa', 1, True, {'raw': '  原输入'}, 'web', '表单')
+        committed, = writer.directory.glob('*.json')
+        pending = committed.with_suffix('.json.pending')
+        original = committed.read_bytes()
+        pending.write_bytes(original)
+        revision = hashlib.sha256(original).hexdigest()
+        ids = set()
+        unlink = Path.unlink
+        for path, selector in ((committed, committed.stem), (pending, committed.stem + '.pending')):
+            def deny_source(item, *args, **kwargs):
+                if item == path:
+                    raise PermissionError('source is busy')
+                return unlink(item, *args, **kwargs)
+            for attempt in range(3):
+                journal = self.journal()
+                with patch.object(Path, 'unlink', deny_source), self.assertRaisesRegex(PermissionError, 'source is busy'):
+                    journal.archive(selector, revision)
+                self.assertEqual(path.read_bytes(), original)
+                rows = journal.saved_drafts.list(include_archived=True)
+                self.assertEqual(len(rows), len(ids) + 1)
+                current, = {row['id'] for row in rows} - ids
+                archive = journal.saved_drafts.directory / (current + '.json')
+                if attempt == 0:
+                    published = archive.read_bytes()
+                self.assertEqual(archive.read_bytes(), published)
+            result = self.journal().archive(selector, revision)
+            self.assertEqual((result['id'], result['state']), (current, 'archived'))
+            self.assertFalse(path.exists())
+            self.assertEqual(self.journal().archive(selector, revision), result)
+            self.assertEqual(Session(self.config).set_exit_draft_lifecycle(selector, 'archived', revision), result)
+            ids.add(current)
+        self.assertEqual(len(ids), 2)
+
+    def test_archive_preserves_empty_and_truncated_publications_and_retries_once(self):
+        for suffix, fragment in [('a', b''), ('b', b'{"format": 2, "draft":')]:
+            writer = self.journal()
+            writer.checkpoint('web-' + suffix * 8, 1, True, {'raw': '原始输入'}, 'web', '表单')
+            journal = self.journal()
+            row, = journal.list()
+            selector, revision = row['id'], row['state_revision']
+            stored = journal._archive_id(selector, revision)
+            directory = journal.saved_drafts.directory
+            directory.mkdir(exist_ok=True)
+            destination = directory / (stored + '.json')
+            destination.write_bytes(fragment)
+            receipt = journal.archive(selector, revision)
+            self.assertEqual((receipt['id'], receipt['state']), (stored, 'archived'))
+            self.assertEqual(journal.saved_drafts.load(stored)['draft'], {'raw': '原始输入'})
+            self.assertEqual(self.journal().archive(selector, revision), receipt)
+            retained, = directory.glob(stored + '.partial-*.raw')
+            self.assertEqual(retained.read_bytes(), fragment)
+            self.assertEqual(journal.list(), [])
+
+    def test_archive_conflicting_valid_record_cannot_be_quarantined_or_replaced(self):
+        writer = self.journal()
+        writer.checkpoint('web-aaaaaaaa', 1, True, {'raw':'source'}, 'web', '表单')
+        reader = self.journal()
+        row, = reader.list()
+        stored = reader._archive_id(row['id'], row['state_revision'])
+        source, _ = reader._read(row['id'])
+        reader.saved_drafts.import_record({**source['record'], 'id':stored, 'format':2, 'lifecycle':'archived',
+                                           'draft':{'raw':'other'}})
+        with self.assertRaisesRegex(ValueError, '不同内容'):
+            reader.archive(row['id'], row['state_revision'])
+        self.assertEqual(reader.saved_drafts.load(stored)['draft'], {'raw':'other'})
+        self.assertEqual(reader.load(row['id'])['draft'], {'raw':'source'})
+        self.assertFalse(list(reader.saved_drafts.directory.glob('*.partial-*.raw')))
+
+    def test_lost_archive_receipt_detects_subsequent_valid_json_edit(self):
+        writer = self.journal()
+        writer.checkpoint('web-aaaaaaaa', 1, True, {'raw': '原输入'}, 'web', '表单')
+        reader = self.journal()
+        row, = reader.list()
+        result = reader.archive(row['id'], row['state_revision'])
+        path = reader.saved_drafts.directory / (result['id'] + '.json')
+        record = json.loads(path.read_bytes())
+        record['draft']['raw'] = '外部编辑'
+        external = json.dumps(record).encode()
+        path.write_bytes(external)
+        with self.assertRaisesRegex(ValueError, '归档状态无法核对'):
+            self.journal().archive(row['id'], row['state_revision'])
+        self.assertEqual(path.read_bytes(), external)
+
+    def test_reactivated_archive_blocks_consumption_on_retry(self):
+        writer = self.journal()
+        writer.checkpoint('web-aaaaaaaa', 1, True, {'raw': '原输入'}, 'web', '表单')
+        journal = self.journal()
+        row, = journal.list()
+        path = journal.directory / (row['id'] + '.json')
+        raw = path.read_bytes()
+        unlink = Path.unlink
+        def deny_source(item, *args, **kwargs):
+            if item == path:
+                raise PermissionError('busy')
+            return unlink(item, *args, **kwargs)
+        with patch.object(Path, 'unlink', deny_source), self.assertRaises(PermissionError):
+            journal.archive(row['id'], row['state_revision'])
+        archive, = journal.saved_drafts.list(include_archived=True)
+        journal.saved_drafts.set_lifecycle(archive['id'], 'active', archive['state_revision'])
+        with self.assertRaisesRegex(ValueError, '归档状态已变化'):
+            self.journal().archive(row['id'], row['state_revision'])
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual([r['id'] for r in journal.saved_drafts.list()], [archive['id']])
+
     def test_changed_pending_rejects_stale_archive_without_consuming_either_sibling(self):
         self.assertEqual(self.crash_pending(initial=True).returncode,23)
         j=self.journal()
@@ -841,6 +947,7 @@ os._exit(23)
         entered, release = threading.Event(), threading.Event()
         original = coordinator.verify_checkpoint
         def verify(*args):
+            self.assertIsNone(args[3], 'a confirmed revision verifies stored bytes without copying the live draft')
             entered.set()
             if not release.wait(3):
                 raise AssertionError('verification was not released')
@@ -849,15 +956,15 @@ os._exit(23)
             with patch.object(coordinator, 'verify_checkpoint', side_effect=verify), \
                     patch.object(coordinator, 'checkpoint', side_effect=AssertionError('unchanged draft was rewritten')):
                 for _ in range(3):
-                    session.report_exit_surface('web-aaaaaaaa', 1, True,
-                        draft=coordinator.surfaces['web-aaaaaaaa']['draft'],
-                        label='数值与炼金原始输入', kind='web')
+                    result = session.exit_action({'action':'heartbeat', 'surface_id':'web-aaaaaaaa', 'revision':1})
+                    self.assertFalse(result['need_full_draft'])
                     self.assertTrue(entered.wait(1))
                     own = session.exit_status()['participants'][0]
                     self.assertTrue(own['recovery_saved'])
                     self.assertFalse(own['recovery_pending'])
                 release.set()
                 self.assertTrue(coordinator.flush_checkpoints(3))
+            self.assertTrue(session.exit_status()['participants'][0]['recovery_saved'])
         finally:
             release.set()
         self.assertTrue(self.report(session, revision=2, raw='edited')['participants'][0]['recovery_saved'])
@@ -869,8 +976,9 @@ os._exit(23)
         path=self.directory/'exit-recovery'/(identity+'.json')
         damaged=b'{incomplete external replacement'
         path.write_bytes(damaged)
-        state=self.report(session,raw='current raw')
-        own=state['participants'][0]
+        self.assertFalse(session.exit_coordinator.heartbeat('web-aaaaaaaa', 1)['need_full_draft'])
+        self.assertTrue(session.exit_coordinator.flush_checkpoints(3))
+        own=session.exit_status()['participants'][0]
         self.assertFalse(own['has_recovery_draft'])
         self.assertFalse(own['recovery_saved'])
         self.assertTrue(own['recovery_error'])

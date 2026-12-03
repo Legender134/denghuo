@@ -5,13 +5,14 @@ import os
 from pathlib import Path
 import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from zipfile import ZipFile, ZIP_DEFLATED
 
 from companion.backups import BackupManager, NODES, snapshot_identity, game_closed, unlinked, atomic_json
 from companion.engine import Catalog
-from companion.saves import open_save
+from companion.saves import list_slots, open_save
 
 
 class BackupTests(unittest.TestCase):
@@ -419,6 +420,90 @@ class BackupTests(unittest.TestCase):
                 archive.writestr(name, data)
         with self.assertRaisesRegex(ValueError, "校验失败"):
             self.manager.restore(self.root, self.payload(row))
+
+    def test_stage_index_exactly_four_mib_round_trips_and_next_restore_creates_no_directory(self):
+        from companion.backups import MAX_STAGE_BYTES
+        from companion.fs_safety import json_bytes
+        self.manager.tick(self.root)
+        selected = self.manager.events(self.root)[0]
+        files = {f'depth{i}.dat': 'a' * 64 for i in range(1, 28)}
+        row = {'format': 1, 'slot': 1, 'backup_id': selected['id'], 'files': files,
+               'time': self.clock, 'reason': ''}
+        def name(i):
+            return f'.denghuo-stage-1-1234567890-{i:08x}'
+        first = len(json_bytes({name(0): row}))
+        increment = len(json_bytes({name(0): row, name(1): row})) - first
+        records = {name(i): dict(row) for i in range(1 + (MAX_STAGE_BYTES - first) // increment)}
+        padding = MAX_STAGE_BYTES - len(json_bytes(records))
+        for item in records.values():
+            count = min(padding, 1000)
+            item['reason'] = 'x' * count
+            padding -= count
+            if not padding:
+                break
+        self.manager._write_stage_records(self.root, records)
+        index = self.manager.scope(self.root) / 'stages.json'
+        original = index.read_bytes()
+        self.assertEqual(len(original), 4 * 1024 * 1024)
+        self.assertEqual(self.manager.stage_records(self.root), records)
+        # Keep every registered stage directory live on disk so none are prunable.
+        for stage_name in records:
+            (self.root / stage_name).mkdir()
+        before_dirs = {p.name for p in self.root.glob('.denghuo-stage-*')}
+        with self.assertRaisesRegex(ValueError, '暂存记录'):
+            self.manager.restore(self.root, self.payload(selected))
+        self.assertEqual({p.name for p in self.root.glob('.denghuo-stage-*')}, before_dirs)
+        self.assertEqual(index.read_bytes(), original)
+
+    def test_vanished_legacy_stage_registrations_are_pruned_before_next_restore(self):
+        from companion.backups import MAX_STAGE_BYTES
+        from companion.fs_safety import json_bytes
+        self.manager.tick(self.root)
+        selected = self.manager.events(self.root)[0]
+        files = {f'depth{i}.dat': 'a' * 64 for i in range(1, 28)}
+        row = {'format': 1, 'slot': 1, 'backup_id': selected['id'], 'files': files,
+               'time': self.clock, 'reason': ''}
+        def name(i):
+            return f'.denghuo-stage-1-1234567890-{i:08x}'
+        first = len(json_bytes({name(0): row}))
+        increment = len(json_bytes({name(0): row, name(1): row})) - first
+        records = {name(i): dict(row) for i in range(1 + (MAX_STAGE_BYTES - first) // increment)}
+        self.manager._write_stage_records(self.root, records)
+        # None of those historical stage directories exist on disk anymore; next restore prunes them cleanly.
+        self.manager.restore(self.root, self.payload(selected))
+        self.assertEqual(self.manager.stage_records(self.root), {})
+
+    def test_corrupt_stage_index_and_failed_registration_create_no_directory(self):
+        self.manager.tick(self.root)
+        selected = self.manager.events(self.root)[0]
+        index = self.manager.scope(self.root) / 'stages.json'
+        index.write_bytes(b'{old damaged index')
+        with self.assertRaisesRegex(ValueError, '暂存来源记录损坏'):
+            self.manager.restore(self.root, self.payload(selected))
+        self.assertEqual(index.read_bytes(), b'{old damaged index')
+        self.assertFalse(list(self.root.glob('.denghuo-stage-*')))
+        index.write_bytes(b'{}')
+        with patch('companion.backups.atomic_json', side_effect=OSError('disk full')):
+            with self.assertRaisesRegex(OSError, 'disk full'):
+                self.manager.restore(self.root, self.payload(selected))
+        self.assertEqual(index.read_bytes(), b'{}')
+        self.assertFalse(list(self.root.glob('.denghuo-stage-*')))
+
+    def test_successive_restores_and_undo_free_only_the_consumed_registration(self):
+        selected = self.manager.capture(self.root, 1)
+        retained = '.denghuo-stage-1-10-deadbeef'
+        (self.root / retained).mkdir()
+        old_row = {'format':1, 'slot':1, 'backup_id':selected['id'], 'files':{'game.dat':'0'*64},
+                   'time':self.clock, 'reason':'中断后保留'}
+        self.manager._write_stage_records(self.root, {retained:old_row})
+        with patch('companion.backups.MAX_STAGE_RECORDS', 2):
+            for _ in range(3):
+                self.manager.restore(self.root, self.payload(selected))
+                self.assertEqual(self.manager.stage_records(self.root), {retained:old_row})
+                undo, = self.manager.undo_status(self.root)
+                self.manager.undo(self.root, {**undo, 'confirm':'撤回槽位 1'})
+                self.assertEqual(self.manager.stage_records(self.root), {retained:old_row})
+        self.assertTrue((self.root / retained).is_dir())
 
     def test_failed_directory_swap_rolls_back_original(self):
         self.manager.tick(self.root)
@@ -910,10 +995,28 @@ class BackupTests(unittest.TestCase):
         self.clock+=10;self.manager.tick(self.root)
         self.assertEqual(self.manager.health_status(self.root)['state'],'blocked')
         self.assertIn('槽位 1',self.manager.error)
-        (self.root/'game1/game.dat').write_bytes(b'\0')
-        self.clock+=10;self.manager.tick(self.root)
-        self.assertEqual(self.manager.health_status(self.root)['state'],'waiting')
-        self.assertEqual(self.manager.error,'')
+        self.assertEqual(list_slots(self.root)[0]['state'], 'invalid')
+        for marker, state in [(b'\x00', 'empty'), (b'\x01', 'ended')]:
+            with self.subTest(state=state):
+                (self.root/'game1/game.dat').write_bytes(marker)
+                self.assertEqual(list_slots(self.root)[0]['state'], state)
+                with patch.object(self.manager, 'capture', side_effect=AssertionError('terminal slot retried')):
+                    self.clock += 10
+                    self.manager.tick(self.root)
+                    self.assertEqual(self.manager.health_status(self.root)['state'], 'waiting')
+                    self.assertEqual(self.manager.error, '')
+                    receipt = self.manager.final_capture(self.root, time.monotonic() + 2)
+                self.assertTrue(receipt['ok'], receipt)
+                self.assertEqual(receipt['state'], 'no-save')
+
+    def test_final_capture_appends_this_observation_of_identical_bytes(self):
+        self.manager.tick(self.root)
+        self.clock += 42
+        result = self.manager.final_capture(self.root, time.monotonic() + 2)
+        self.assertTrue(result['ok'], result)
+        history, = self.manager.history(self.root)
+        self.assertEqual((history['time'], history['last_seen']), (10000, 10042))
+        self.assertEqual([r['time'] for r in self.manager.events(self.root)], [10000, 10042])
 
     def test_preview_changed_progress_rejects_before_staging_or_index_discovery(self):
         self.manager.tick(self.root)

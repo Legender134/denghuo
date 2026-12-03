@@ -182,7 +182,7 @@ def _preference_disk_stamp(prefs):
     try:
         with unlinked(prefs.path).open('rb') as stream:
             raw = stream.read(16385)
-        return checksum(raw)
+        return prefs.disk_stamp(raw)
     except FileNotFoundError:
         return None
 
@@ -192,7 +192,7 @@ def _target(session, *, include_drafts=False, include_backups=True,
     knowledge_stamp = None
     if include_knowledge:
         try:
-            knowledge_stamp = session.knowledge._read()[1]
+            knowledge_stamp = session.knowledge.read_state()[1]
         except (OSError, ValueError) as exc:
             # An unavailable category cannot be written; healthy categories remain usable.
             knowledge_stamp = {'unavailable': True, 'error': str(exc)}
@@ -201,7 +201,7 @@ def _target(session, *, include_drafts=False, include_backups=True,
     return {'root': session.settings['save_root'], 'context': session.backup_context,
             'settings_revision': session.settings_revision,
             'config_error': session.config_error, 'knowledge': knowledge_stamp,
-            'preferences_disk': prefs_stamp, 'preferences_loaded': prefs._disk_stamp if include_preferences else None,
+            'preferences_disk': prefs_stamp, 'preferences_loaded': prefs.loaded_disk_stamp if include_preferences else None,
             'preferences_revision': prefs.generation if include_preferences else None,
             'preferences_values': prefs.values if include_preferences else None,
             'backups': _backup_guard(session) if include_backups else None,
@@ -222,7 +222,7 @@ def _locks(session):
 
 
 def status(session):
-    with session._backup_io(), _locks(session):
+    with session.backup_io(), _locks(session):
         stored = session.knowledge.status()
         backup = session.backups.snapshot(session.settings['save_root'])
         rows = []
@@ -261,7 +261,7 @@ def status(session):
                                     if valid else row['error']),
                          'content': content, 'error': row.get('error', '')})
         preference_error = session.play_preferences.error
-        if _preference_disk_stamp(session.play_preferences) != session.play_preferences._disk_stamp:
+        if _preference_disk_stamp(session.play_preferences) != session.play_preferences.loaded_disk_stamp:
             preference_error = '游玩设置文件已被其他进程修改；请先在游玩显示与快捷键中重新读取，当前选择仍保留'
         for key, label in PREFERENCE_LABELS.items():
             rows.append({'key': 'preference:' + key, 'group': 'preference', 'label': label,
@@ -292,11 +292,11 @@ def _export(session, payload, backup_expected=None):
         raw, _ = flows.export_batch(session.backups, session.settings['save_root'], {'selected': backups, 'expected': backup_expected})
         contents['backups.zip'] = _portable_backups(raw)
     if any(key.startswith(('plan:', 'favorite:')) for key in selected):
-        value, _ = session.knowledge._read()
+        value, _ = session.knowledge.read_state()
         value['recent'] = []
         value['plans'] = [portable_record(row) for row in value['plans'] if 'plan:' + row['id'] in selected]
         value['favorites'] = [identity for identity in value['favorites'] if 'favorite:' + identity in selected]
-        session.knowledge._validate(value)
+        session.knowledge.validate_state(value)
         contents['knowledge.json'] = encode(value)
     preferences = {key: copy.deepcopy(session.play_preferences.values[key]) for key in PREFERENCE_LABELS if 'preference:' + key in selected}
     if preferences:
@@ -317,20 +317,18 @@ def _export(session, payload, backup_expected=None):
 
 
 def export_preview(session, payload):
-    with session._backup_io(), _locks(session):
+    with session.backup_io(), _locks(session):
         preview, _, backup_expected = _export(session, payload)
-        if not hasattr(session, '_migration_export_previews'):
-            session._migration_export_previews = {}
-        session._migration_export_previews[preview['expected']] = backup_expected
-        while len(session._migration_export_previews) > flows.MAX_BATCH:
-            session._migration_export_previews.pop(next(iter(session._migration_export_previews)))
+        session.migration_export_previews[preview['expected']] = backup_expected
+        while len(session.migration_export_previews) > flows.MAX_BATCH:
+            session.migration_export_previews.pop(next(iter(session.migration_export_previews)))
         return preview
 
 
 def export_bundle(session, payload):
-    with session._backup_io(), _locks(session):
+    with session.backup_io(), _locks(session):
         expected = payload.get('expected')
-        previews = getattr(session, '_migration_export_previews', {})
+        previews = session.migration_export_previews
         if not isinstance(expected, str) or expected not in previews:
             raise ValueError('导出预览已过期，请重新预览导出清单')
         preview, raw, _ = _export(session, payload, previews[expected])
@@ -377,7 +375,7 @@ def inspect(session, raw):
                     raise ValueError('迁移包文件校验失败，尚未导入')
         globals.inspect(contents)
         knowledge = read_json(contents['knowledge.json']) if 'knowledge.json' in contents else {'format': 1, 'favorites': [], 'recent': [], 'plans': []}
-        session.knowledge._validate(knowledge)
+        session.knowledge.validate_state(knowledge)
         if knowledge['recent']:
             raise ValueError('迁移包不应包含旧机器最近访问记录')
         preferences = read_json(contents['preferences.json']) if 'preferences.json' in contents else {}
@@ -424,7 +422,7 @@ def _preview(session, raw):
              'global_names': global_names}
     target = _target(session, **scope)
     knowledge_error = target['knowledge'].get('error', '') if isinstance(target['knowledge'], dict) else ''
-    value = session.knowledge._read()[0] if scope['include_knowledge'] and not knowledge_error else None
+    value = session.knowledge.read_state()[0] if scope['include_knowledge'] and not knowledge_error else None
     rows = []
     if global_metadata:
         global_error = session.config_error
@@ -496,14 +494,14 @@ def _preview(session, raw):
 
 
 def import_preview(session, raw):
-    with session._backup_io(), _locks(session):
+    with session.backup_io(), _locks(session):
         return _preview(session, raw)[0]
 
 
 def import_bundle(session, raw, payload):
-    with session._backup_operation(mutating=True) as operation, _locks(session):
+    with session.backup_operation(mutating=True) as operation, _locks(session):
         preview, contents, incoming, preferences, target = _preview(session, raw)
-        session._check_settings_commit(operation)
+        session.check_settings_commit(operation)
         if payload.get('confirmed') is not True or payload.get('expected') != preview['expected']:
             raise ValueError('迁移包、本机目标或资料已变化，请重新预览；尚未应用')
         available = {row['key']: row for row in preview['rows']}
@@ -528,7 +526,7 @@ def import_bundle(session, raw, payload):
                     # The complete preview binds every incoming global target, even unselected ones.
                     # _preview already checked its token; apply also rejects races before publication.
                     retained = globals.apply(session.backups, session.settings['save_root'], contents, replace,
-                                              global_target, lambda: session._check_settings_commit(operation))
+                                              global_target, lambda: session.check_settings_commit(operation))
                     results.extend({'key': 'global:' + name, 'ok': True, 'saved': True,
                                     'message': '已写入原始字节；导入前原件保留于 ' + retained['retained_directory']
                                         + '；游戏根目录本事务暂存保留于 ' + retained['temporary_directory'],
@@ -540,7 +538,7 @@ def import_bundle(session, raw, payload):
         knowledge_keys = [key for key in selected if key.startswith(('plan:', 'favorite:'))]
         if knowledge_keys:
             try:
-                value, stamp = session.knowledge._read()
+                value, stamp = session.knowledge.read_state()
                 merged = copy.deepcopy(value)
                 for row in incoming['plans']:
                     if 'plan:' + row['id'] in knowledge_keys:
@@ -551,8 +549,8 @@ def import_bundle(session, raw, payload):
                 if len(merged['plans']) > MAX_PLANS or len(merged['favorites']) > MAX_FAVORITES:
                     raise ValueError('合并后超过原有方案/收藏数量上限，请减少选择')
                 if merged != value:
-                    session._check_settings_commit(operation)
-                    session.knowledge._write(merged, stamp)
+                    session.check_settings_commit(operation)
+                    session.knowledge.import_state(merged, stamp)
                 results.extend({'key': key, 'ok': True, 'saved': True, 'message': available[key]['detail']} for key in knowledge_keys)
             except (OSError, ValueError) as exc:
                 results.extend({'key': key, 'ok': False, 'saved': False, 'error': str(exc)} for key in knowledge_keys)
@@ -561,7 +559,7 @@ def import_bundle(session, raw, payload):
             try:
                 patch = {key.split(':', 1)[1]: preferences[key.split(':', 1)[1]] for key in preference_keys}
                 # Actual target settings are retained for every unselected or nonportable field.
-                session._check_settings_commit(operation)
+                session.check_settings_commit(operation)
                 session.play_preferences.update(patch, expected_generation=session.play_preferences.generation)
                 if session.manager_available:
                     session.manager_commands.put(('play_settings_changed', session.play_preferences.generation))
@@ -574,10 +572,10 @@ def import_bundle(session, raw, payload):
                 results.extend({'key': key, 'ok': False, 'saved': False, 'error': '本机连接设置尚未修复，请重新绑定后预览；尚未导入进度'} for key in backup_keys)
             else:
                 try:
-                    session._check_settings_commit(operation)
+                    session.check_settings_commit(operation)
                     transfer = flows.import_batch(session.backups, session.settings['save_root'], contents['backups.zip'], checksum(contents['backups.zip']), [key.split(':', 1)[1] for key in backup_keys], True)
                     results.extend({**row, 'key': 'backup:' + row['source_file'], 'saved': row['ok'], 'message': '已保存到助手档案；未回档'} for row in transfer['results'])
-                    session.backups._storage_cache = None
+                    session.backups.invalidate_storage_cache()
                 except (OSError, ValueError) as exc:
                     results.extend({'key': key, 'ok': False, 'saved': False, 'error': str(exc)} for key in backup_keys)
         if 'exit-drafts.json' in contents:
@@ -586,7 +584,7 @@ def import_bundle(session, raw, payload):
                 if key not in selected:
                     continue
                 try:
-                    session._check_settings_commit(operation)
+                    session.check_settings_commit(operation)
                     imported = session.exit_drafts.import_record(record)
                     results.append({'key': key, 'ok': True, 'saved': True, **imported})
                 except (OSError, ValueError) as exc:
@@ -598,7 +596,7 @@ def import_bundle(session, raw, payload):
 
 
 def global_recovery_preview(session):
-    with session._backup_io(), _locks(session):
+    with session.backup_io(), _locks(session):
         preview = globals.recovery_preview(session.backups, session.settings['save_root'])
         if preview['pending']:
             preview['expected'] = checksum(encode({'global': preview['expected'],
@@ -609,7 +607,7 @@ def global_recovery_preview(session):
 
 
 def global_recovery(session, payload):
-    with session._backup_operation(mutating=True) as operation, _locks(session):
+    with session.backup_operation(mutating=True) as operation, _locks(session):
         if session.config_error:
             raise ValueError('本机连接设置不可用，请先修复；未恢复全局进度')
         raw_preview = globals.recovery_preview(session.backups, session.settings['save_root'])
@@ -620,4 +618,4 @@ def global_recovery(session, payload):
         if payload.get('expected') != expected:
             raise ValueError('全局进度恢复目标或连接设置已变化，请重新预览')
         return globals.recover(session.backups, session.settings['save_root'], {**payload, 'expected': raw_preview.get('expected')},
-                               lambda: session._check_settings_commit(operation))
+                               lambda: session.check_settings_commit(operation))

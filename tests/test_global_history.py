@@ -12,11 +12,6 @@ import unittest
 from unittest.mock import Mock, patch
 import zipfile
 
-# Set both profile roots before importing application modules; never discover a real save root.
-_profile = tempfile.TemporaryDirectory(prefix='lamp-global-history-profile-')
-os.environ['APPDATA'] = str(Path(_profile.name)/'roaming')
-os.environ['LOCALAPPDATA'] = str(Path(_profile.name)/'local')
-
 from companion import global_history as history, global_progress as files
 from companion.service import Session
 from tests import test_backup_destination as slot_fixtures
@@ -27,6 +22,9 @@ class GlobalHistoryTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory(prefix='lamp-global-history-')
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name).resolve()
+        profile = patch.dict(os.environ, {'APPDATA': str(self.base/'roaming'), 'LOCALAPPDATA': str(self.base/'local')})
+        profile.start()
+        self.addCleanup(profile.stop)
         self.saves = self.base/'synthetic-game'
         self.saves.mkdir()
         self.config = self.base/'assistant'/'settings.json'

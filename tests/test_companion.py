@@ -748,7 +748,7 @@ class SaveTests(unittest.TestCase):
         session=Session(config)
         original=Path.open
         def deny_backup(path,*args,**kwargs):
-            if path.name.startswith('config.recovery-'):raise PermissionError('controlled denied backup')
+            if path.name.startswith(('config.recovery-', '.config.recovery-')):raise PermissionError('controlled denied backup')
             return original(path,*args,**kwargs)
         with patch.object(Path,'open',new=deny_backup):
             with self.assertRaisesRegex(ValueError,'备份失败'):

@@ -7,11 +7,10 @@ import math
 import hashlib
 import os
 import threading
-import uuid
-from contextlib import contextmanager
 from pathlib import Path
 import time
 
+from .fs_safety import FileLock, staged_bytes, sync_directory
 from .hotkeys import DEFAULT_BINDINGS, normalize_chord
 
 PLAY_DEFAULTS = {'enabled': True, 'alerts': True, 'anchor': 'top_left', 'offset_x': 16,
@@ -48,6 +47,10 @@ def validate_preferences(row):
     return result
 
 
+class SettingsConflict(ValueError):
+    """The saved settings changed after the editing window read them."""
+
+
 class PlayPreferences:
     def __init__(self, directory):
         self.path = Path(directory) / 'play-mode.json'
@@ -59,7 +62,7 @@ class PlayPreferences:
         try:
             with self.path.open('rb') as stream:
                 raw = stream.read(16385)
-            self._disk_stamp = hashlib.sha256(raw).hexdigest()
+            self._disk_stamp = self.disk_stamp(raw)
             if len(raw) > 16384:
                 raise ValueError('游玩设置过大')
             self.values = validate_preferences(json.loads(raw.decode('utf-8-sig')))
@@ -70,75 +73,59 @@ class PlayPreferences:
             self.values['enabled'] = False
         self._published = (self.generation, self.values, self.error)
 
+    @staticmethod
+    def disk_stamp(raw):
+        return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+    @property
+    def loaded_disk_stamp(self):
+        return self._disk_stamp
+
     def published(self):
         # One immutable reference swap; UI readers never wait for the disk lock.
         generation, values, error = self._published
         return {'revision': generation, 'settings': copy.deepcopy(values), 'error': error}
 
-    @contextmanager
     def _storage_lock(self):
         from .backups import unlinked
         unlinked(self.path.parent).mkdir(parents=True, exist_ok=True)
-        target = self.path.with_name(self.path.name + '.lock')
-        with unlinked(target).open('a+b') as stream:
-            try:
-                stream.seek(0)
-                if os.name == 'nt':
-                    import msvcrt
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                raise ValueError('另一个助手正在保存或重新读取游玩设置，请稍后重试；当前草稿仍保留') from exc
-            try:
-                if stream.seek(0, 2) == 0:
-                    stream.write(b'\0')
-                    stream.flush()
-                yield
-            finally:
-                stream.seek(0)
-                if os.name == 'nt':
-                    msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        return FileLock(unlinked(self.path.with_name(self.path.name + '.lock')),
+                        busy_error=SettingsConflict, busy_message='另一个助手正在保存或重新读取游玩设置，请稍后重试；当前草稿仍保留')
 
     def update(self, patch, expected_generation=None, *, check_current=None):
         with self.lock, self._storage_lock():
             if check_current:
                 check_current()
             if expected_generation is not None and (type(expected_generation) is not int or expected_generation != self.generation):
-                raise ValueError('游玩设置刚在另一窗口修改，请重新读取已保存设置；当前草稿仍保留')
+                raise SettingsConflict('游玩设置刚在另一窗口修改，请重新读取已保存设置；当前草稿仍保留')
             if not isinstance(patch, dict) or set(patch) - set(PLAY_DEFAULTS):
                 raise ValueError('游玩设置格式不正确')
             clean = validate_preferences({**self.values, **patch})
             try:
                 with self.path.open('rb') as stream:
                     original = stream.read(16385)
-                current_stamp = hashlib.sha256(original).hexdigest()
+                current_stamp = self.disk_stamp(original)
             except FileNotFoundError:
                 current_stamp = None
             if current_stamp != self._disk_stamp:
-                raise ValueError('游玩设置文件刚被修改，请重新读取已保存设置；原文件与当前草稿仍保留')
+                raise SettingsConflict('游玩设置文件刚被修改，请重新读取已保存设置；原文件与当前草稿仍保留')
             self.path.parent.mkdir(parents=True, exist_ok=True)
             if self.error and self.path.exists():
                 preserved = self.path.with_name(f'play-mode.recovery-{time.time_ns()}.json')
                 with self.path.open('rb') as source, preserved.open('xb') as target:
                     while chunk := source.read(65536):
                         target.write(chunk)
-            pending = self.path.with_name(self.path.name + '.' + uuid.uuid4().hex + '.pending')
+                    target.flush()
+                    os.fsync(target.fileno())
+                sync_directory(preserved.parent)
             raw = json.dumps(clean, ensure_ascii=False, indent=2).encode('utf-8')
-            try:
-                with pending.open('xb') as stream:
-                    stream.write(raw)
+            with staged_bytes(self.path, raw) as pending:
                 if check_current:
                     check_current()
                 pending.replace(self.path)
-            finally:
-                if pending.exists():
-                    pending.unlink()
+                sync_directory(self.path.parent)
             self.values, self.error = clean, ''
-            self._disk_stamp = hashlib.sha256(raw).hexdigest()
+            self._disk_stamp = self.disk_stamp(raw)
             self.generation += 1
             self._published = (self.generation, clean, '')
             return {'settings': copy.deepcopy(clean), 'revision': self.generation}
@@ -146,7 +133,7 @@ class PlayPreferences:
     def reload(self, *, expected_generation=None, check_current=None):
         with self.lock, self._storage_lock():
             if expected_generation is not None and expected_generation != self.generation:
-                raise ValueError('游玩设置刚在另一窗口修改；当前草稿仍保留，请重新读取。')
+                raise SettingsConflict('游玩设置刚在另一窗口修改；当前草稿仍保留，请重新读取。')
             saved = type(self)(self.path.parent)
             if check_current:
                 check_current()

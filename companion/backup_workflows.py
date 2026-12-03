@@ -16,9 +16,12 @@ import re
 import shutil
 import stat
 import threading
+import time
 import uuid
+import zlib
 from zipfile import ZipFile, ZipInfo, ZIP_STORED, ZIP_DEFLATED, BadZipFile
 
+from .fs_safety import FileLock, json_bytes, sync_directory
 from .backups import MAX_TOTAL, STAGE_NAME, BackupLibrary, unlinked
 from .backup_archive import IDENTITY, read_archive, player_summary, valid_time
 
@@ -38,27 +41,13 @@ def _automatic_lock(manager, root, *, create_directory=True):
         manager.ensure_storage()
         directory = unlinked(manager.directory)
         if create_directory:directory.mkdir(parents=True,exist_ok=True)
-        stream = unlinked(directory.parent/'.backup-library-write.lock').open('a+b')
-    with stream:
+        lock_path = unlinked(directory.parent / '.backup-library-write.lock')
+    with FileLock(lock_path, busy_message='另一窗口正在处理备份或自动保留策略，请稍后重试'):
+        manager._library_write_owner = threading.get_ident()
         try:
-            stream.seek(0)
-            if os.name == 'nt':
-                import msvcrt
-                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError as exc:
-            raise ValueError('另一窗口正在处理备份或自动保留策略，请稍后重试') from exc
-        try:
-            if stream.seek(0,2)==0:stream.write(b'\0');stream.flush()
-            manager._library_write_owner = threading.get_ident()
             yield
         finally:
             manager._library_write_owner = None
-            stream.seek(0)
-            if os.name == 'nt':msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
-            else:fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
 
 
 def _automatic_policy(raw):
@@ -101,21 +90,32 @@ def automatic_status(manager, root):
     return {**result,'enabled':value['enabled']}
 
 
+def slot_recency(rows):
+    """One-based rank within a slot; equal observation times share the best rank."""
+    ranks = {}
+    for slot in range(1, 7):
+        own = sorted((row for row in rows if row['slot'] == slot),
+                     key=lambda row: row['last_seen'], reverse=True)
+        previous = None
+        for position, row in enumerate(own, 1):
+            if row['last_seen'] != previous:
+                rank, previous = position, row['last_seen']
+            ranks[slot, row['id']] = rank
+    return ranks
+
+
 def _automatic_inventory(manager, root):
     manager.events(root)  # A damaged timeline cannot be bypassed.
     rows = manager.history(root, discover=False)
     protected = protected_records(manager,root,rows)
-    recent = set()
-    for slot in range(1,7):
-        own = sorted((row for row in rows if row['slot']==slot),key=lambda row:row['last_seen'],reverse=True)
-        if own:
-            boundary = own[min(AUTOMATIC_KEEP,len(own))-1]['last_seen']
-            recent.update((row['slot'],row['id']) for row in own if row['last_seen']>=boundary)
+    ranks = slot_recency(rows)
     candidates,kept = [],[]
     for row in sorted(rows,key=lambda row:(row['last_seen'],row['slot'],row['id'])):
         attrs = unlinked(manager.scope(root)/(row['id']+'.zip')).stat()
         item = {**row,'bytes':attrs.st_size,'file_revision':[attrs.st_size,attrs.st_mtime_ns]}
-        reason = protected.get((row['slot'],row['id'])) or ('每槽最近保留范围内（同时间记录一起保留）' if (row['slot'],row['id']) in recent else '')
+        key = row['slot'], row['id']
+        item['protected'] = key in protected or ranks[key] == 1
+        reason = protected.get(key) or ('每槽最近保留范围内（同时间记录一起保留）' if ranks[key] <= AUTOMATIC_KEEP else '')
         (kept if reason else candidates).append({**item,'reason':reason or '容量不足时可移入保留目录'})
     return rows,candidates,kept
 
@@ -192,82 +192,214 @@ def automatic_repair(manager, root, payload):
                 'message':'已完整保留损坏策略：'+str(preserved)+'；策略已重建为关闭状态。需要自动整理时，请重新预览并启用。'}
 
 
-def automatic_remove_intent(manager, root, source, target, indexes, identity, after_indexes):
-    """Keep enough exact evidence to roll back one interrupted automatic move."""
+REMOVAL_INTENT = 'automatic-retention-pending.json'
+MAX_REMOVAL_INTENT = 8 * 1048576
+
+
+def _revision(raw):
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def _archive_revision(path):
+    path = unlinked(path)
+    before = path.stat()
+    if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_TOTAL:
+        raise ValueError('移出备份类型或大小不受支持，全部原件保留')
+    digest, size = hashlib.sha256(), 0
+    with path.open('rb') as stream:
+        opened = os.fstat(stream.fileno())
+        while chunk := stream.read(65536):
+            size += len(chunk)
+            if size > MAX_TOTAL:
+                raise ValueError('移出备份超过大小限制，全部原件保留')
+            digest.update(chunk)
+    after = unlinked(path).stat()
+    if (not os.path.samestat(before, opened) or not os.path.samestat(before, after)
+            or size != before.st_size or size != after.st_size or before.st_mtime_ns != after.st_mtime_ns):
+        raise ValueError('整理核对期间原 ZIP 已变化，全部副本保留')
+    return digest.hexdigest(), size
+
+
+def remove_to_retention(manager, root, row, originals, after):
+    """Publish intent before creating or changing anything in the recycle bin."""
     from .backups import atomic_json
     scope = manager.scope(root)
-    path = unlinked(scope/'automatic-retention-pending.json')
-    if path.exists():raise ValueError('上一项自动整理尚未核对，请等待下一次捕获恢复原件')
-    records = {}
-    for name,raw in indexes.items():
-        after_raw = json.dumps(after_indexes[name],ensure_ascii=True,indent=2).replace('\n',os.linesep).encode('utf-8')
-        records[name] = {'before':hashlib.sha256(raw).hexdigest() if raw is not None else None,
-                         'after':hashlib.sha256(after_raw).hexdigest(),
-                         'original':base64.b64encode(gzip.compress(raw,mtime=0)).decode('ascii') if raw is not None else None}
-    raw = source.read_bytes()
-    value = {'format':1,'scope':scope.name,'id':identity,'target':target.name,
-             'sha256':hashlib.sha256(raw).hexdigest(),'indexes':records}
-    if len(json.dumps(value,ensure_ascii=True,indent=2).encode())>8*1048576:
-        raise ValueError('自动整理中断保护记录过大，尚未移出任何副本，请使用手动整理')
-    atomic_json(path,value)
-    return path
+    identity = row['id']
+    source = unlinked(scope / (identity + '.zip'))
+    target = unlinked(manager.directory.parent / 'backup-recycle' / scope.name /
+                      f'{identity}-{time.time_ns()}.zip')
+    sidecar = unlinked(target.with_suffix('.json'))
+    path = unlinked(scope / REMOVAL_INTENT)
+    if path.exists() or target.exists() or sidecar.exists():
+        raise ValueError('移出记录或保留位置已被占用，全部副本保留，请重新核对')
+    metadata = {'id': identity, 'slot': row['slot'], 'label': row.get('label', ''),
+                'first_seen': row['time'], 'last_seen': row['last_seen'], 'locked': row.get('locked', False)}
+    indexes = {}
+    for name, raw in originals.items():
+        if manager._index_bytes(scope / name) != raw:
+            raise ValueError('备份索引在移出前已变化，请重新预览')
+        indexes[name] = {'before': _revision(raw), 'after': _revision(json_bytes(after[name])),
+                         'original': base64.b64encode(gzip.compress(raw, mtime=0)).decode('ascii')
+                         if raw is not None else None}
+    intent = {'format': 2, 'scope': scope.name, 'id': identity, 'source': source.name,
+              'target': target.name, 'sha256': _archive_revision(source)[0], 'indexes': indexes,
+              'metadata_sha256': _revision(json_bytes(metadata))}
+    encoded = json_bytes(intent)
+    if len(encoded) > MAX_REMOVAL_INTENT:
+        raise ValueError('移出中断保护记录过大，尚未移出任何副本')
+    expected = _revision(encoded)
+    atomic_json(path, intent)
+    try:
+        _finish_removal(manager, root, commit=(after, metadata), expected=expected)
+    except (ValueError, OSError):
+        _finish_removal(manager, root, expected=expected)
+        raise
+
+
+def _original_index(record):
+    if not isinstance(record, dict) or set(record) != {'before', 'after', 'original'}:
+        raise ValueError('中断索引原件无法核验，全部副本保留')
+    if not isinstance(record['after'], str) or not IDENTITY.fullmatch(record['after']):
+        raise ValueError('中断索引提交摘要无法核验，全部副本保留')
+    raw = None
+    if record['original'] is not None:
+        try:
+            compressed = base64.b64decode(record['original'], validate=True)
+            with gzip.GzipFile(fileobj=BytesIO(compressed)) as stream:
+                raw = stream.read(32 * 1048576 + 1)
+        except (ValueError, TypeError, EOFError, OSError, zlib.error) as exc:
+            raise ValueError('中断索引原件无法核验，全部副本保留') from exc
+        if len(raw) > 32 * 1048576:
+            raise ValueError('中断索引原件过大')
+    if _revision(raw) != record['before']:
+        raise ValueError('中断索引原件无法核验，全部副本保留')
+    return raw
+
+
+def _index_state(manager, path, record):
+    signature = _revision(manager._index_bytes(path))
+    if signature not in (record['before'], record['after']):
+        raise ValueError('中断后索引已被其他操作修改；原 ZIP 和中断记录保留，未自动覆盖')
+    return signature
+
+
+def _metadata_state(manager, sidecar, value):
+    # Format 1 never bound a sidecar to the operation. Leave any such file intact.
+    if value['format'] == 1:
+        return None
+    signature = _revision(manager._index_bytes(sidecar))
+    if signature not in (None, value['metadata_sha256']):
+        raise ValueError('保留区元数据与中断记录冲突，全部原件保留')
+    return signature
 
 
 def automatic_recovery_plan(manager, root, *, deadline=None):
-    """Read-only exact evidence validation, also used before destination copying."""
+    """Validate all participants without mutation, including during library migration."""
     from .backups import check_capture_deadline
-    scope = manager.scope(root); path = unlinked(scope/'automatic-retention-pending.json')
-    if not path.exists():return
+    scope = manager.scope(root)
+    path = unlinked(scope / REMOVAL_INTENT)
+    if not path.exists():
+        return None
     check_capture_deadline(deadline)
-    with path.open('rb') as stream:raw = stream.read(8*1048576+1)
-    if len(raw)>8*1048576:raise ValueError('自动整理中断记录过大，原件保留，请核对备份目录')
-    value = json.loads(raw)
-    if (not isinstance(value,dict) or set(value)!={'format','scope','id','target','sha256','indexes'}
-            or type(value['format']) is not int or value['format']!=1 or value['scope']!=scope.name
-            or not isinstance(value['id'],str) or not IDENTITY.fullmatch(value['id'])
-            or not isinstance(value['sha256'],str) or not IDENTITY.fullmatch(value['sha256'])
-            or not isinstance(value['target'],str) or not re.fullmatch(re.escape(value['id'])+r'-[0-9]+\.zip',value['target'])
-            or not isinstance(value['indexes'],dict) or set(value['indexes'])!={'history.json','timeline.json'}):
-        raise ValueError('自动整理中断记录无法核验，全部原件保留，请核对备份目录')
-    restored = {}
-    for name,record in value['indexes'].items():
-        index = unlinked(scope/name)
-        current = manager._index_bytes(index)
-        signature = hashlib.sha256(current).hexdigest() if current is not None else None
-        if not isinstance(record,dict) or set(record)!={'before','after','original'} or signature not in (record['before'],record['after']):
-            raise ValueError('自动整理中断后索引已被其他操作修改；原 ZIP 和中断记录保留，未自动覆盖')
-        if signature==record['after']:
-            original = None
-            if record['original'] is not None:
-                if not isinstance(record['original'],str):raise ValueError('中断索引原件无法核验')
-                with gzip.GzipFile(fileobj=BytesIO(base64.b64decode(record['original'],validate=True))) as stream:
-                    original = stream.read(32*1048576+1)
-                if len(original)>32*1048576:raise ValueError('中断索引原件过大')
-            if (hashlib.sha256(original).hexdigest() if original is not None else None)!=record['before']:
-                raise ValueError('中断索引原件无法核验，全部副本保留')
-            restored[name] = original
-    source = unlinked(scope/(value['id']+'.zip'))
-    target = unlinked(manager.directory.parent/'backup-recycle'/scope.name/value['target'])
+    with path.open('rb') as stream:
+        raw = stream.read(MAX_REMOVAL_INTENT + 1)
+    if len(raw) > MAX_REMOVAL_INTENT:
+        raise ValueError('自动整理中断记录过大，原件保留，请核对备份目录')
+    def unique_fields(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('整理中断记录含重复字段，无法核验，全部副本保留')
+        return result
+    value = json.loads(raw, object_pairs_hook=unique_fields)
+    fields = {'format', 'scope', 'id', 'target', 'sha256', 'indexes'}
+    if isinstance(value, dict) and value.get('format') == 2:
+        fields.update(('source', 'metadata_sha256'))
+    if (not isinstance(value, dict) or set(value) != fields or type(value['format']) is not int
+            or value['format'] not in (1, 2) or value['scope'] != scope.name
+            or not isinstance(value['id'], str) or not IDENTITY.fullmatch(value['id'])
+            or not isinstance(value['sha256'], str) or not IDENTITY.fullmatch(value['sha256'])
+            or not isinstance(value['target'], str) or not re.fullmatch(re.escape(value['id']) + r'-[0-9]+\.zip', value['target'])
+            or not isinstance(value['indexes'], dict) or set(value['indexes']) != {'history.json', 'timeline.json'}
+            or value['format'] == 2 and (value['source'] != value['id'] + '.zip'
+                or not isinstance(value['metadata_sha256'], str) or not IDENTITY.fullmatch(value['metadata_sha256']))):
+        raise ValueError('整理中断记录无法核验，全部原件保留，请核对备份目录')
+    originals = {}
+    for name, record in value['indexes'].items():
+        originals[name] = _original_index(record)
+        _index_state(manager, scope / name, record)
+    source = unlinked(scope / (value['id'] + '.zip'))
+    target = unlinked(manager.directory.parent / 'backup-recycle' / scope.name / value['target'])
+    sidecar = unlinked(target.with_suffix('.json'))
+    _metadata_state(manager, sidecar, value)
+    if source.exists() and target.exists():
+        raise ValueError('中断整理两端均有副本，未自动覆盖；请核对原件')
     available = source if source.exists() else target
-    if source.exists() and target.exists():raise ValueError('中断整理两端均有副本，未自动覆盖；请核对原件')
-    with available.open('rb') as stream:archive = stream.read(MAX_TOTAL+1)
-    if len(archive)>MAX_TOTAL or hashlib.sha256(archive).hexdigest()!=value['sha256']:
-        raise ValueError('自动整理保留原件已变化，未自动覆盖')
+    if not available.exists():
+        raise FileNotFoundError('中断整理两端的 ZIP 均缺失，索引和中断记录保留，请核对原件')
+    signature, size = _archive_revision(available)
+    if signature != value['sha256']:
+        raise ValueError('中断整理保留原件已变化，未自动覆盖')
     check_capture_deadline(deadline)
-    return {'scope':scope,'path':path,'source':source,'target':target,'available':available,
-            'restored':restored,'id':value['id'],'bytes':len(archive),
-            'pending_sha256':hashlib.sha256(raw).hexdigest()}
+    return {'scope': scope, 'path': path, 'source': source, 'target': target, 'available': available,
+            'originals': originals, 'value': value, 'id': value['id'], 'bytes': size,
+            'pending_sha256': _revision(raw)}
+
+
+def _finish_removal(manager, root, *, commit=None, expected=None, deadline=None):
+    from .backups import atomic_json
+    plan = automatic_recovery_plan(manager, root, deadline=deadline)
+    if plan is None:
+        if commit is not None:
+            raise ValueError('移出中断记录已变化，尚未提交')
+        return
+    if expected is not None and plan['pending_sha256'] != expected:
+        raise ValueError('移出中断记录已变化，全部副本保留')
+    scope, value = plan['scope'], plan['value']
+    destination = plan['target'] if commit else plan['source']
+    if plan['available'] != destination:
+        if not destination.parent.exists():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            sync_directory(destination.parent.parent)
+            sync_directory(destination.parent.parent.parent)
+        if unlinked(destination).exists():
+            raise ValueError('中断整理两端均有副本，未自动覆盖；请核对原件')
+        plan['available'].replace(destination)
+        sync_directory(destination.parent)
+        sync_directory(plan['available'].parent)
+    sidecar = unlinked(plan['target'].with_suffix('.json'))
+    metadata = _metadata_state(manager, sidecar, value)
+    if commit and metadata is None:
+        atomic_json(sidecar, commit[1])
+    elif not commit and metadata is not None:
+        sidecar.unlink()
+        sync_directory(sidecar.parent)
+    for name in ('history.json', 'timeline.json'):
+        path = unlinked(scope / name)
+        record = value['indexes'][name]
+        desired = record['after' if commit else 'before']
+        if _index_state(manager, path, record) != desired:
+            if commit:
+                atomic_json(path, commit[0][name])
+            else:
+                manager._restore_index_bytes(path, plan['originals'][name])
+    for name, record in value['indexes'].items():
+        if _revision(manager._index_bytes(scope / name)) != record['after' if commit else 'before']:
+            raise ValueError('移出期间索引发生冲突，全部副本与中断记录保留')
+    other = plan['source'] if commit else plan['target']
+    if (other.exists() or _archive_revision(destination)[0] != value['sha256']
+            or _metadata_state(manager, sidecar, value) != (value['metadata_sha256'] if commit else None)
+            or _revision(manager._index_bytes(plan['path'])) != plan['pending_sha256']):
+        raise ValueError('移出期间原件或中断记录已变化，全部副本保留')
+    plan['path'].unlink()
+    sync_directory(scope)
+    manager.scanned.discard(str(scope))
+    manager.invalidate_storage_cache()
+    if not commit:
+        manager._set_notice(root, '已将中断的整理退回活动库，完整原 ZIP 和原记录保留。')
 
 
 def automatic_recover(manager, root, *, deadline=None):
-    plan = automatic_recovery_plan(manager,root,deadline=deadline)
-    if plan is None:return
-    if plan['available']==plan['target']:plan['target'].replace(plan['source'])
-    for name,original in plan['restored'].items():manager._restore_index_bytes(plan['scope']/name,original)
-    plan['path'].unlink()
-    scope=plan['scope']
-    manager.scanned.discard(str(scope));manager._storage_cache=None
-    manager._set_notice(root,'已将中断的自动整理退回活动库，完整原 ZIP 和原记录保留；接下来重新核对容量。')
+    _finish_removal(manager, root, deadline=deadline)
 
 
 def automatic_headroom(manager, root, slot, identity, incoming, *, deadline=None):
@@ -342,7 +474,7 @@ def _stage_stat(path):
     return digest(sorted(rows))
 
 
-def inspect_stage(manager, root, payload):
+def inspect_stage(manager, root, payload, *, catalog=None):
     """Inspect one exact stage. Never infer ownership from the directory name alone."""
     with manager.lock:
         name = payload.get('file')
@@ -373,7 +505,7 @@ def inspect_stage(manager, root, payload):
             if metadata['files'] != actual:
                 raise ValueError('原备份与暂存内容不一致，不能重试；原件仍保留')
             from .engine import Catalog
-            rules = Catalog().data
+            rules = (catalog if catalog is not None else Catalog()).data
             if type(game.get('version')) is not int or not 850 <= game['version'] <= rules['version_code']:
                 raise ValueError('原备份版本未通过当前规则兼容检查；请保留并使用兼容版本核对')
             if stamp != _stage_stat(path):
@@ -391,9 +523,9 @@ def inspect_stage(manager, root, payload):
         return result
 
 
-def stage_preview(manager, root, payload):
+def stage_preview(manager, root, payload, *, catalog=None):
     with manager.lock:
-        result = inspect_stage(manager, root, payload)
+        result = inspect_stage(manager, root, payload, catalog=catalog)
         if not result['retryable']:
             raise ValueError(result['error'] or '暂存未通过检查，原件仍保留')
         manager.closed_check()
@@ -406,9 +538,9 @@ def stage_preview(manager, root, payload):
         return result
 
 
-def retry_stage(manager, root, payload):
+def retry_stage(manager, root, payload, *, catalog=None):
     with manager.lock:
-        preview = stage_preview(manager, root, payload)
+        preview = stage_preview(manager, root, payload, catalog=catalog)
         if (payload.get('confirmed') is not True or payload.get('expected') != preview['expected']
                 or payload.get('confirm') != preview['confirm_phrase']):
             raise ValueError('暂存、原备份或当前进度已变化，请重新预览并明确确认确切目标；尚未回档')
@@ -461,7 +593,7 @@ def _storage_inventory(manager, root):
         from .backup_recovery import protection
         pending_names, _, pending_error = protection(manager, root)
         if isinstance(root, BackupLibrary):
-            manager._storage_cache = None
+            manager.invalidate_storage_cache()
             return {'default_policy': 'preserve-all', 'groups': [
                         {'kind': 'active', 'title': '活动历史', 'rows': active, 'directory': str(scope)},
                         {'kind': 'retained', 'title': '移出后保留', 'rows': retained,
@@ -509,7 +641,7 @@ def _storage_inventory(manager, root):
                            'retryable': bool(checked and checked['retryable']),
                            'error': checked.get('error', '') if checked else '',
                            'protected': pending or not bool(owner), 'recovery_protected':pending})
-        manager._storage_cache = None  # Include newly interrupted stages immediately.
+        manager.invalidate_storage_cache()  # Include newly interrupted stages immediately.
         return {'default_policy':'preserve-all', 'groups':[
                     {'kind':'active','title':'活动历史','rows':active,'directory':str(scope)},
                     {'kind':'retained','title':'移出后保留','rows':retained,'directory':str(manager.directory.parent/'backup-recycle'/scope.name)},
@@ -749,19 +881,16 @@ def retention_preview(manager, root, payload):
         keep = policy.get('keep_per_slot')
         days = policy.get('older_than_days')
         budget = policy.get('target_mib')
-        positions = {}
-        for slot in range(1,7):
-            own = sorted((row for row in rows if row['slot']==slot),key=lambda row:row['last_seen'],reverse=True)
-            positions.update({(row['slot'],row['id']):i for i,row in enumerate(own)})
+        ranks = slot_recency(rows)
         candidates,kept = [],[]
         active_bytes = sum(row['bytes'] for row in rows)
         remaining = active_bytes
         for row in sorted(rows,key=lambda row:row['last_seen']):
             key = (row['slot'],row['id'])
             reason = protected.get(key)
-            if positions[key]==0:reason = reason or '每个槽位的最新记录始终保留'
+            if ranks[key] == 1:reason = reason or '每个槽位的最新记录始终保留'
             eligible = not reason and bool(keep is not None or days is not None or budget is not None)
-            if keep is not None and positions[key]<keep:eligible=False;reason=reason or '处于所选每槽位保留数量内'
+            if keep is not None and ranks[key] <= keep:eligible=False;reason=reason or '处于所选每槽位保留数量内'
             if days is not None and manager.clock()-row['last_seen']<days*86400:eligible=False;reason=reason or '未达到所选观察年龄'
             if budget is not None and remaining<=budget*1048576:eligible=False;reason=reason or '已达到活动库目标'
             if eligible:
@@ -770,7 +899,7 @@ def retention_preview(manager, root, payload):
                 candidates.append({**row,'archive_signature':hashlib.sha256(stable_transfer(raw)).hexdigest(),'reason':'符合手动整理条件，移入可重新加入的保留目录'})
                 remaining-=row['bytes']
             else:
-                kept.append({**row,'protected':key in protected or positions[key]==0,
+                kept.append({**row,'protected':key in protected or ranks[key] == 1,
                              'reason':reason or '默认保留全部'})
         selected = [{'slot':row['slot'],'id':row['id']} for row in candidates]
         signature = {'policy':policy,'candidates':[(row['slot'],row['id'],row['archive_signature']) for row in candidates],
@@ -784,7 +913,8 @@ def retention_preview(manager, root, payload):
 def archive_retention(manager, root, payload):
     if payload.get('confirmed') is not True:
         raise ValueError('请先核对具体候选，并确认移入可重新加入的保留目录')
-    with manager.lock:
+    with manager.lock, _automatic_lock(manager, root):
+        automatic_recover(manager, root)
         preview = retention_preview(manager,root,payload)
         if payload.get('expected')!=preview['expected']:
             raise ValueError('整理候选已变化，请重新预览；尚未移出任何记录')
@@ -795,6 +925,8 @@ def archive_retention(manager, root, payload):
                 results.append({'slot':row['slot'],'id':row['id'],'ok':True})
             except (ValueError,OSError) as exc:
                 results.append({'slot':row['slot'],'id':row['id'],'ok':False,'error':str(exc)})
+                if (manager.scope(root) / REMOVAL_INTENT).exists():
+                    break
         return {'results':results,'archived':sum(row['ok'] for row in results),'deleted':0,
                 'message':'原ZIP移入可重新加入的保留目录；回档前副本和游戏存档未改变'}
 
@@ -881,7 +1013,7 @@ def _copy_files(path):
     return files, directories, stamps
 
 
-def _reclaim_inventory(manager, root):
+def _reclaim_inventory(manager, root, *, catalog=None):
     view = _storage_inventory(manager, root)
     records = manager.history(root)
     protected = protected_records(manager,root,records)
@@ -939,7 +1071,7 @@ def _reclaim_inventory(manager, root):
                                saved=(owner.get('summary') or {}).get('saved'))
                     row['reclaim_reason'] = '损坏原件可逐字节外部存档；不代表可恢复进度'
                 elif group['kind']=='stage':
-                    checked = inspect_stage(manager, root, {'file': row['file']})
+                    checked = inspect_stage(manager, root, {'file': row['file']}, catalog=catalog)
                     if not checked['verified']:
                         raise ValueError(checked['error'])
                     row.update(source_id=checked['source']['id'], verification=checked['verification'])
@@ -975,7 +1107,7 @@ def _reclaim_inventory(manager, root):
     return view
 
 
-def _reclaim_snapshot(manager, root, payload):
+def _reclaim_snapshot(manager, root, payload, *, catalog=None):
     selected = payload.get('selected')
     if not isinstance(selected,list) or not 1<=len(selected)<=MAX_BATCH:
         raise ValueError('请选择1–32项具体保留原件')
@@ -985,7 +1117,7 @@ def _reclaim_snapshot(manager, root, payload):
             raise ValueError('原件选择清单不正确')
     if len({(item['kind'],item['file']) for item in selected})!=len(selected):
         raise ValueError('原件选择清单包含重复项')
-    view = _reclaim_inventory(manager,root)
+    view = _reclaim_inventory(manager,root,catalog=catalog)
     rows, contents, total = [], {}, 0
     for number,item in enumerate(selected):
         group = next(g for g in view['groups'] if g['kind']==item['kind'])
@@ -1021,9 +1153,9 @@ def _reclaim_snapshot(manager, root, payload):
             'note':'默认保留全部。实际回收只涉及所选原件内容字节；不增加活动额度，不恢复游戏。损坏原件归档不代表可恢复。'},contents
 
 
-def reclaim_preview(manager, root, payload):
+def reclaim_preview(manager, root, payload, *, catalog=None):
     with manager.lock:
-        return _reclaim_snapshot(manager,root,payload)[0]
+        return _reclaim_snapshot(manager,root,payload,catalog=catalog)[0]
 
 
 def _external_archive(manager, root, payload):
@@ -1069,9 +1201,9 @@ def _verify_external(path, preview, contents):
     return hashlib.sha256(raw).hexdigest()
 
 
-def reclaim_export(manager, root, payload):
+def reclaim_export(manager, root, payload, *, catalog=None):
     with manager.lock:
-        preview,contents = _reclaim_snapshot(manager,root,payload)
+        preview,contents = _reclaim_snapshot(manager,root,payload,catalog=catalog)
         if payload.get('expected')!=preview['expected']:
             raise ValueError('原件、保护或连接已变化，请重新预览')
         path = _external_archive(manager,root,payload)
@@ -1082,16 +1214,16 @@ def reclaim_export(manager, root, payload):
                 for name,raw in contents.items():
                     archive.writestr(name,raw)
             stream.flush(); os.fsync(stream.fileno())
-        if _reclaim_snapshot(manager,root,payload)[0]['expected']!=preview['expected']:
+        if _reclaim_snapshot(manager,root,payload,catalog=catalog)[0]['expected']!=preview['expected']:
             raise ValueError('原件或保护在归档期间变化，请重新预览；外部归档已保留')
         checksum = _verify_external(path,preview,contents)
         return {**preview,'external_path':str(path),'archive_sha256':checksum,'verified':True,
                 'message':'已重新读取真实外部路径，逐文件核验索引和所有原件字节；尚未回收'}
 
 
-def reclaim_execute(manager, root, payload):
+def reclaim_execute(manager, root, payload, *, catalog=None):
     with manager.lock:
-        preview,contents = _reclaim_snapshot(manager,root,payload)
+        preview,contents = _reclaim_snapshot(manager,root,payload,catalog=catalog)
         if payload.get('expected')!=preview['expected']:
             raise ValueError('原件、清单、名称、保护或连接已变化，请重新预览；尚未回收')
         if (payload.get('confirmed') is not True or payload.get('exact_targets')!=preview['selected']
@@ -1102,9 +1234,9 @@ def reclaim_execute(manager, root, payload):
         checksum = _verify_external(path,preview,contents)
         if payload.get('archive_sha256')!=checksum:
             raise ValueError('外部归档已变化，请重新外部存档并核验')
-        if _reclaim_snapshot(manager,root,payload)[0]['expected']!=preview['expected']:
+        if _reclaim_snapshot(manager,root,payload,catalog=catalog)[0]['expected']!=preview['expected']:
             raise ValueError('原件或保护在核验期间变化，请重新预览；尚未回收')
-        guard_groups = _reclaim_inventory(manager,root)['groups']
+        guard_groups = _reclaim_inventory(manager,root,catalog=catalog)['groups']
         def indexes():
             return {name:manager._index_bytes(manager.scope(root)/name)
                     for name in ('history.json','restores.json','timeline.json','restores-pending.json')}
@@ -1117,7 +1249,7 @@ def reclaim_execute(manager, root, payload):
                 result['error'] = '前项未完成，已停止；请重新读取剩余原件并预览'
             else:
                 try:
-                    if indexes()!=guard_indexes or _reclaim_inventory(manager,root)['groups']!=guard_groups:
+                    if indexes()!=guard_indexes or _reclaim_inventory(manager,root,catalog=catalog)['groups']!=guard_groups:
                         raise ValueError('保护、名称或源清单在执行期间变化，停止回收')
                     if _verify_external(path,preview,contents)!=checksum:
                         raise ValueError('外部归档已变化，停止回收')
@@ -1177,15 +1309,15 @@ def reclaim_execute(manager, root, payload):
                     result['error'] = str(exc)+'；外部归档仍保留，重试须刷新并重新预览剩余原件'
                     halted = True
             results.append(result)
-        manager._storage_cache = None
+        manager.invalidate_storage_cache()
         return {'results':results,'released_bytes':sum(row['released_bytes'] for row in results),
                 'success_count':sum(row['ok'] for row in results),'failure_count':sum(not row['ok'] for row in results),
                 'external_path':str(path),'archive_sha256':checksum,'restored':False,
                 'message':'已按明确目标回收原件；外部归档保持。部分失败时已停止，结果列出实际释放字节和已回收文件。'}
 
 
-def storage_inventory(manager, root):
+def storage_inventory(manager, root, *, catalog=None):
     with manager.lock:
         if isinstance(root, BackupLibrary):
             return _storage_inventory(manager, root)
-        return _reclaim_inventory(manager,root)
+        return _reclaim_inventory(manager,root,catalog=catalog)

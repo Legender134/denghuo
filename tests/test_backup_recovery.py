@@ -142,10 +142,16 @@ class BackupRecoveryTests(unittest.TestCase):
                         copies = [contents(p) for p in root.iterdir() if p.is_dir()]
                         self.assertIn(before, copies)
                         self.assertIn(target, copies)
+                        if kind == 'restore':
+                            stage = recovery.records(restarted, root)['1']['incoming']
+                            self.assertIn(stage, restarted.stage_records(root))
                         result = execute_choice(restarted, root, choice)
                         self.assertTrue(result['ok'])
                         self.assertEqual(contents(root / 'game1'), target if choice == 'continue' else before)
                         self.assertEqual(restarted.recovery_status(root)['pending'], [])
+                        if kind == 'restore':
+                            self.assertEqual(stage in restarted.stage_records(root), choice == 'cancel')
+                            self.assertEqual((root / stage).is_dir(), choice == 'cancel')
                         journals = restarted.journals(root)
                         self.assertEqual(len([r for r in journals if r['id'] == pending[0]['id']]),
                                          int(choice == 'continue'))
@@ -200,6 +206,7 @@ class BackupRecoveryTests(unittest.TestCase):
                 execute_choice(restarted, root, 'finish')
             self.assertEqual(contents(root / 'game1'), current)
             self.assertEqual((m.scope(root) / 'restores.json').read_bytes(), journals)
+            self.assertEqual(restarted.stage_records(root), {})
             self.assertEqual(restarted.recovery_status(root)['pending'], [])
 
     def test_changed_active_original_target_and_empty_directory_are_refused_and_protected(self):
