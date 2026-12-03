@@ -4,25 +4,7 @@
   <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>灯火 · 完整面板</title>
   <link rel="icon" href="/icon.svg" type="image/svg+xml"><link rel="stylesheet" href="/style.css">
-  <script src="/backups.js" defer></script>
-  <script src="/references.js" defer></script>
-  <script src="/app.js" defer></script>
-  <script src="/rules.js" defer></script>
-  <script src="/compare.js" defer></script>
-  <script src="/character.js" defer></script>
-  <script src="/workspace.js" defer></script>
-  <script src="/alchemy.js" defer></script>
-  <script src="/help.js" defer></script>
-  <script src="/updates.js" defer></script>
-  <script src="/play.js" defer></script>
-  <script src="/backup-workflows.js" defer></script>
-  <script src="/backup-libraries.js" defer></script>
-  <script src="/backup-destination.js" defer></script>
-  <script src="/global-history.js" defer></script>
-  <script src="/migration.js" defer></script>
-  <script src="/scouting.js" defer></script>
-  <script src="/floor-guide.js" defer></script>
-  <script src="/forecast.js" defer></script>
+  <script type="module" src="/main.js"></script>
 </head>
 <body>
   <aside class="sidebar">
@@ -160,7 +142,7 @@
         <div class="page-heading"><div><h1>方案与收藏</h1></div><div class="backup-actions"><button id="workspace-character-open" class="secondary">编辑共享角色条件</button><button id="workspace-refresh" class="secondary">重新读取资料库</button></div></div>
 
         <p id="workspace-error" class="rule-warning" role="alert" hidden></p><p id="workspace-status" class="muted" role="status"></p>
-        <section class="panel workspace-section"><div class="panel-title"><h2>方案</h2><span class="tiny-label">固定参数</span></div><div class="form-grid"><label>搜索方案名称或备注<input id="workspace-search" type="search" placeholder="输入名称、用途或假设"></label><label>方案类型<select id="workspace-kind"><option value="all">全部类型</option><option value="numeric">数值计算</option><option value="character">共享角色条件</option><option value="equipment">装备比较</option><option value="manual">手动局势草稿</option><option value="alchemy">炼金计划</option></select></label><label>排序<select id="workspace-sort"><option value="updated">最近更新在前</option><option value="name">按名称排序</option></select></label></div><p id="workspace-results-status" class="muted" role="status"></p><button id="workspace-reset" class="secondary" type="button">重置筛选</button><div id="workspace-plans" class="workspace-list"></div></section>
+        <section class="panel workspace-section"><div class="panel-title"><h2>方案</h2><span class="tiny-label">固定参数</span></div><div class="form-grid"><label>搜索方案名称或备注<input id="workspace-search" type="search" placeholder="输入名称、用途或假设"></label><label>方案类型<select id="workspace-kind"><option value="all">全部类型</option><option value="numeric">数值计算</option><option value="character">共享角色条件</option><option value="equipment">装备比较</option><option value="manual">手动局势草稿</option><option value="alchemy">炼金计划</option></select></label><label>排序<select id="workspace-sort"><option value="updated">最近更新在前</option><option value="name">按名称排序</option></select></label></div><p id="workspace-results-status" class="muted" role="status"></p><button id="workspace-reset" class="secondary" type="button">重置筛选</button><div id="workspace-naming-drafts" class="backup-actions" hidden></div><div id="workspace-plans" class="workspace-list"></div></section>
         <div class="restore-comparison"><section class="panel workspace-section"><h2>收藏资料</h2><div id="workspace-favorites" class="workspace-list"></div></section><section class="panel workspace-section"><h2>最近查看</h2><div id="workspace-recent" class="workspace-list"></div></section></div>
         <details id="character-disclosure" class="panel workspace-section workspace-character"><summary>共享角色条件</summary><section id="character-editor" class="workspace-section">
           <h2>共享角色条件</h2><p class="muted">把基础力量、已知戒指、力大无穷天赋和临时状态留作固定参考，跨试算、装备比较与局势草稿复用。空白或未确认保持待确认；快照变化不会覆盖你的编辑。</p>

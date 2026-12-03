@@ -1,10 +1,11 @@
+import assert from 'node:assert/strict';
+import { createPanel } from '../web/app.js';
+import { createFixture, FakeNode } from './test_harness/fake_dom.mjs';
+
 // Production component logic in an isolated synthetic DOM; no browser or GUI.
-'use strict';
-const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm'),path=require('node:path');
-const source=fs.readFileSync(path.join(__dirname,'../web/app.js'),'utf8');
+
 const document={body:{},activeElement:null};document.activeElement=document.body;
-function node(){return {dataset:{},children:[],open:false,isConnected:true,textContent:'',
-  focus(){document.activeElement=this;},replaceChildren(...children){this.children=children;},append(child){this.children.push(child);}};}
+function node(){ return new FakeNode('div', document); }
 document.createElement=()=>node();
 function list(kind){
   const target=node();let html='';
@@ -22,12 +23,11 @@ function list(kind){
 }
 const nodes={'#advice-list':list('advice'),'#map-coordinate-list':node(),'#map-summary':node(),'#map-coordinates':node()};
 let opened=null;
-const context=vm.createContext({document,$:id=>nodes[id],JSON,Map,Array,String,escapeHTML:String,
+const context=createFixture(createPanel, {document,$:id=>nodes[id],JSON,Map,Array,String,escapeHTML:String,
   state:{started:1,settings:{save_root:'/synthetic',mode:'save'},active_slot:1,run_id:'run-a'},
   showItem:(item,reference)=>{opened={item,reference};}});
-vm.runInContext(source.slice(source.indexOf('function snapshotViewOwner('),source.indexOf('function render(){')),context);
-vm.runInContext(source.slice(source.indexOf('function renderMapText('),source.indexOf('function renderMap(map){')),context);
-const call=(name,...args)=>{context.args=args;return vm.runInContext(`${name}(...args)`,context);};
+
+const call=(name,...args)=>context[name](...args);
 const water={entry:'items.waterskin',healing_timing:'instant',values:[
   {label:'首次恢复',value:'80',unit:'HP'},{label:'最终实际恢复',value:'80',unit:'HP'},
   {label:'实际新增屏障',value:'0',unit:'点'}]};
@@ -105,4 +105,4 @@ assert.equal(nodes['#map-coordinate-list'].children.length,4,'unknown map cells 
 const firstCell=nodes['#map-coordinate-list'].children[0];call('renderMapText',structuredClone(map));assert.equal(nodes['#map-coordinate-list'].children[0],firstCell);
 call('renderMapText',null);assert.equal(nodes['#map-coordinate-list'].children.length,0);assert(nodes['#map-coordinates'].hidden);
 console.log(JSON.stringify({reading_state:true,same_run_focus:true,new_run_and_ambiguous_focus:true,
-  latest_item_reference:true,terrain_water_semantics:true,unchanged_map_nodes:true,scope:'synthetic DOM/VM only'}));
+  latest_item_reference:true,terrain_water_semantics:true,unchanged_map_nodes:true,scope:'synthetic DOM only'}));

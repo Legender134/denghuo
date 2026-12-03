@@ -4,8 +4,9 @@ from pathlib import Path
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
-from urllib.request import build_opener, ProxyHandler
+from urllib.request import build_opener, ProxyHandler, Request
 
 from companion.engine import Catalog, PREFIX
 from companion.reference import entry, image_path, images
@@ -59,12 +60,38 @@ class ReferenceAPITests(unittest.TestCase):
                 with opener.open(server.origin + row['image']['url']) as response:
                     self.assertEqual(response.headers['Content-Type'], 'image/png')
                     self.assertEqual(response.read()[:8], b'\x89PNG\r\n\x1a\n')
-                for suffix in ('/api/reference?id=missing', '/reference-images/../app.js'):
+                for url in (row['image']['url'], '/map-atlas/tiles_sewers.png', '/forecast.wasm'):
+                    with self.subTest(url=url), opener.open(server.origin + url) as asset:
+                        self.assertIn('private', asset.headers['Cache-Control'])
+                        self.assertIn('immutable', asset.headers['Cache-Control'])
+                        etag = asset.headers['ETag']
+                        self.assertTrue(asset.read())
+                    request = Request(server.origin + url, headers={'If-None-Match': 'W/'+etag})
+                    with self.assertRaises(HTTPError) as cached:
+                        opener.open(request)
+                    with cached.exception as response:
+                        self.assertEqual(response.code, 304)
+                        self.assertEqual(response.headers['ETag'], etag)
+                        self.assertEqual(response.read(), b'')
+                for url in ('/index.html', '/api/status'):
+                    with opener.open(Request(server.origin + url, headers={'If-None-Match':'*'})) as response:
+                        self.assertEqual(response.status, 200)
+                        self.assertEqual(response.headers['Cache-Control'], 'no-store')
+                for suffix in ('/api/reference?id=missing', '/reference-images/../app.js', '/map-atlas/unknown.png', '/map-atlas/../app.js'):
                     with self.subTest(suffix=suffix), self.assertRaises(HTTPError) as error:
                         opener.open(server.origin + suffix)
                     self.assertEqual(error.exception.code, 404)
                 with opener.open(server.origin + '/references.js') as response:
                     self.assertIn(b'publicReferenceId', response.read())
+                types = {'/': 'text/html; charset=utf-8', '/app.js': 'text/javascript; charset=utf-8',
+                         '/forecast-worker.js': 'text/javascript; charset=utf-8', '/style.css': 'text/css; charset=utf-8',
+                         '/icon.svg': 'image/svg+xml; charset=utf-8', '/forecast.wasm': 'application/wasm'}
+                with patch('mimetypes.guess_type', return_value=('text/plain', None)) as system_mime:
+                    for route, mime in types.items():
+                        with self.subTest(route=route), opener.open(server.origin + route) as response:
+                            self.assertEqual(response.headers['Content-Type'], mime)
+                            self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
+                    system_mime.assert_not_called()
             finally:
                 server.shutdown()
                 server.server_close()

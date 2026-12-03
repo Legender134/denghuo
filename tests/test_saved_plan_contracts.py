@@ -27,11 +27,17 @@ class SavedPlanContracts(unittest.TestCase):
         self.session = SimpleNamespace(catalog=self.catalog, values=PlayerValues(NumericRules(self.catalog)))
         self.store = KnowledgeWorkspace(Path(self.directory.name) / 'knowledge.json', self.session)
 
-    def wire(self, kind, identity, items=None, ack=None, **options):
-        result = subprocess.run([NODE, str(ROOT / 'tools/verify_saved_plan_contracts.js'), '--wire'],
-            input=json.dumps({'kind': kind, 'id': identity, 'items': items, 'ack': ack, **options}),
-            text=True, encoding='utf-8', capture_output=True, check=True)
+    def frontend(self, command, payload):
+        result = subprocess.run(
+            [NODE, '--trace-warnings', str(ROOT / 'tools/verify_saved_plan_contracts.js'), command],
+            input=json.dumps(payload), text=True, encoding='utf-8', capture_output=True, timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, '')
         return json.loads(result.stdout)
+
+    def wire(self, kind, identity, items=None, ack=None, **options):
+        return self.frontend('--wire', {'kind': kind, 'id': identity, 'items': items, 'ack': ack, **options})
 
     def save_payload(self, payload):
         return self.store.save(**{key: value for key, value in payload.items() if key != 'action'})
@@ -75,10 +81,8 @@ class SavedPlanContracts(unittest.TestCase):
         payload = self.wire('weapon', identity, items)['payloads'][0]
         saved = self.save_payload(payload)
         reopened = self.store.reopen(saved['id'])
-        rendered = subprocess.run([NODE, str(ROOT / 'tools/verify_saved_plan_contracts.js'), '--reopen'],
-            input=json.dumps(reopened), text=True, encoding='utf-8', capture_output=True)
-        self.assertEqual(rendered.returncode, 0, rendered.stderr)
-        self.assertEqual(json.loads(rendered.stdout)['references'], saved['origin']['references'])
+        rendered = self.frontend('--reopen', reopened)
+        self.assertEqual(rendered['references'], saved['origin']['references'])
         self.assertNotIn('references', saved['params'])
         self.assertEqual(saved['origin']['references']['b']['user_note']['title'], '备用冰剑')
         duplicate = self.save_payload({**payload, 'name': '独立副本'})

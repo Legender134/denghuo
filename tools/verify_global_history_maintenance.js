@@ -1,23 +1,15 @@
-// Production handlers in a synthetic DOM/VM: no browser, GUI, game, or user files.
-'use strict';
-const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
-const root=path.resolve(__dirname,'..'),html=fs.readFileSync(path.join(root,'web/index.html'),'utf8');
+import path from 'node:path';
+import fs from 'node:fs';
+import assert from 'node:assert/strict';
+import { createPanel } from '../web/app.js';
+import { createFixture, FakeNode, element as fakeElement } from './test_harness/fake_dom.mjs';
+
+// Production handlers in a synthetic DOM: no browser, GUI, game, or user files.
+
+const root=path.resolve(import.meta.dirname,'..'),html=fs.readFileSync(path.join(root,'web/index.html'),'utf8');
 const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(match=>match[1]);
 assert.equal(new Set(ids).size,ids.length,'HTML IDs must remain unique');
-function node(id=''){
-  const value={id,value:'',textContent:'',dataset:{},listeners:{},children:[],disabled:false,checked:false,open:false,hidden:false,
-    addEventListener(type,fn){this.listeners[type]=fn;},showModal(){this.open=true;},close(){this.open=false;},
-    append(...items){this.children.push(...items);},replaceChildren(...items){this.children=items;this._html='';},
-    contains(child){return flatten(this).includes(child);},querySelectorAll(selector){return selector==='button'?flatten(this).filter(child=>child.tag==='button'):[];},
-    querySelector(selector){return this.querySelectorAll(selector)[0]||null;},click(){return this.listeners.click?.({target:this});}};
-  Object.defineProperty(value,'innerHTML',{configurable:true,get(){return this._html||'';},set(text){
-    this._html=text;this.children=[...text.matchAll(/<(input|button|option)\b([^>]*)>/g)].map(match=>{
-      const child=node();child.tag=match[1];const attrs=match[2];
-      for(const attr of attrs.matchAll(/\b([\w-]+)="([^"]*)"/g)){if(attr[1].startsWith('data-'))child.dataset[attr[1].slice(5).replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase())]=attr[2];else child[attr[1]]=attr[2];}
-      child.disabled=/\bdisabled(?:\s|$)/.test(attrs);return child;
-    });
-  }});return value;
-}
+function node(id=''){ const row=fakeElement(id); row.parseMarkup=true; const descriptor=Object.getOwnPropertyDescriptor(FakeNode.prototype,'innerHTML'); Object.defineProperty(row,'innerHTML',{...descriptor,configurable:true}); return row; }
 const flatten=value=>[value,...value.children.flatMap(flatten)],plain=value=>JSON.parse(JSON.stringify(value));
 function harness(){
   const nodes=new Map(ids.map(id=>[id,node(id)])),reads=[],writes=[],downloads=[],navigations=[];
@@ -33,15 +25,15 @@ function harness(){
   const query=selector=>[...new Set([...nodes.values()].flatMap(flatten))].filter(value=>selector.split(',').some(part=>{
     const match=part.trim().match(/^\[data-([\w-]+)\]$/);return match&&Object.hasOwn(value.dataset,match[1].replace(/-([a-z])/g,(_,letter)=>letter.toUpperCase()));
   }));
-  const context=vm.createContext({console,URLSearchParams,Map,Set,Number,String,Math,Promise,JSON,Date,
+  const context=createFixture(createPanel, {console,URLSearchParams,Map,Set,Number,String,Math,Promise,JSON,Date,
     state:{backup_context:'context-1'},token:'synthetic-token',view:'other',$:get,$$:query,
     escapeHTML:value=>String(value).replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char])),fmtTime:String,
     document,URL:{createObjectURL:()=> 'blob:synthetic',revokeObjectURL(){}},setTimeout:callback=>callback(),
     inlineError:(target,text)=>target.textContent=text,navigate:page=>navigations.push(page),poll:async()=>{},sourceURL:()=>null,names:{backups:'存档时光机'},
     getJSON:url=>new Promise((resolve,reject)=>reads.push({url,resolve,reject})),post:(url,payload)=>new Promise((resolve,reject)=>writes.push({url,payload:plain(payload),resolve,reject})),
     fetch:async(url,options)=>{writes.push({url,payload:JSON.parse(options.body)});return {ok:true,blob:async()=>({synthetic:true})};}});
-  const run=source=>vm.runInContext(source,context),load=file=>run(fs.readFileSync(path.join(root,'web',file),'utf8'));
-  return {context,get,query,reads,writes,downloads,navigations,run,load,click:id=>get('#'+id).click(),submit:id=>get('#'+id).listeners.submit({preventDefault(){}})};
+
+  return {context,get,query,reads,writes,downloads,navigations,click:id=>get('#'+id).click(),submit:id=>get('#'+id).listeners.submit({preventDefault(){}})};
 }
 const library='b'.repeat(24),archive='c'.repeat(32),id='a'.repeat(64);
 const row={id,time:100,library,files:{'badges.dat':{valid:false,summary:null,error:'成就原始字节变化'},'rankings.dat':{valid:true,summary:{total:8,won:2,records:3,daily_history:1},error:''}}};
@@ -50,11 +42,11 @@ const saved={library,archive:null,context:'context-1',health:{state:'blocked',er
   storage:{bytes:67108864,active_bytes:67108864,active_count:512,limit:67108864,pending_originals:0,total_local_bytes:134217728},snapshot_limit:512};
 const maintenance={mode:'retain-local',expected:'maintenance-fresh',records:512,bytes:67108864,damaged_count:1,latest_usable:{id,time:100,files:['rankings.dat']},
   originals:[{path:'objects/synthetic.dat',bytes:123,sha256:'f'.repeat(64),damaged:true}],missing_originals:['objects/missing.dat'],active_after:{count:0,bytes:0},disk_bytes_released:0,message:'归档后重新捕获当前文件'};
-async function read(h,value=saved){const loading=h.run('loadGlobalHistory(true)');h.reads.at(-1).resolve(structuredClone(value));await loading;}
-async function preview(h,recovery=false,value=maintenance){const opening=h.run(`previewGlobalHistoryMaintenance(${recovery})`);h.writes.at(-1).resolve(structuredClone(value));await opening;}
-function confirm(h,choice='retain-local'){h.get('#global-history-maintenance-choice').value=choice;h.get('#global-history-maintenance-choice').listeners.change();h.get('#global-history-maintenance-confirm').checked=true;h.run('renderGlobalHistoryControls()');}
+async function read(h,value=saved){const loading=h.context.loadGlobalHistory(true);h.reads.at(-1).resolve(structuredClone(value));await loading;}
+async function preview(h,recovery=false,value=maintenance){const opening=h.context.previewGlobalHistoryMaintenance(recovery);h.writes.at(-1).resolve(structuredClone(value));await opening;}
+function confirm(h,choice='retain-local'){h.get('#global-history-maintenance-choice').value=choice;h.get('#global-history-maintenance-choice').listeners.change();h.get('#global-history-maintenance-confirm').checked=true;h.context.renderGlobalHistoryControls();}
 async function verifyMaintenance(){
-  const h=harness();h.load('global-history.js');await read(h);
+  const h=harness();h.context.panel.globalHistory.initGlobalHistory();await read(h);
   assert.equal(h.writes.length,0,'discovery must not mutate');assert.match(h.get('#global-history-damaged').innerHTML,/隔离的损坏历史/);
   assert.match(h.get('#global-history-list').innerHTML,/仅导出排行榜/);assert.match(h.get('#global-history-list').innerHTML,/其他健康文件可独立使用/);
   assert.match(h.get('#global-history-storage').textContent,/512 \/ 512/);
@@ -63,13 +55,13 @@ async function verifyMaintenance(){
   assert.match(h.get('#global-history-maintenance-summary').textContent,/512.*67,108,864/);assert.match(h.get('#global-history-maintenance-summary').textContent,/磁盘释放 0 字节/);
   assert.match(h.get('#global-history-maintenance-originals').innerHTML,/f{64}/);assert.match(h.get('#global-history-maintenance-originals').innerHTML,/损坏或结构不可用原件仍保留/);assert.match(h.get('#global-history-maintenance-latest').textContent,/排行榜/);
   assert.match(h.get('#global-history-maintenance-originals').innerHTML,/objects\/missing.dat · 关联原件已缺失/);assert.match(h.get('#global-history-maintenance-summary').textContent,/1 项已缺失/);
-  h.get('#global-history-maintenance-confirm').checked=true;h.run('renderGlobalHistoryControls()');assert(h.get('#global-history-maintenance-submit').disabled,'confirmation without operation is insufficient');
+  h.get('#global-history-maintenance-confirm').checked=true;h.context.renderGlobalHistoryControls();assert(h.get('#global-history-maintenance-submit').disabled,'confirmation without operation is insufficient');
   confirm(h);assert(!h.get('#global-history-maintenance-submit').disabled);
   const failed=h.submit('global-history-maintenance-form');assert.deepEqual(h.writes.at(-1).payload,{action:'maintenance',context:'context-1',library,expected:maintenance.expected,confirmed:true});
   assert(h.get('#global-history-maintenance-close').disabled);let prevented=false;h.get('#global-history-maintenance-dialog').listeners.cancel({preventDefault(){prevented=true;}});assert(prevented);
   h.writes.at(-1).reject(new Error('原件字节变化，重新预览'));await failed;
   assert.equal(h.get('#global-history-maintenance-choice').value,'retain-local');assert(!h.get('#global-history-maintenance-confirm').checked);confirm(h);assert(h.get('#global-history-maintenance-submit').disabled,'stale expected cannot be resubmitted');
-  const fresh=h.run('previewGlobalHistoryMaintenance(false,true)');h.writes.at(-1).resolve({...maintenance,expected:'maintenance-new'});await fresh;
+  const fresh=h.context.previewGlobalHistoryMaintenance(false,true);h.writes.at(-1).resolve({...maintenance,expected:'maintenance-new'});await fresh;
   assert.equal(h.get('#global-history-maintenance-choice').value,'retain-local');assert(!h.get('#global-history-maintenance-confirm').checked);confirm(h);
   const done=h.submit('global-history-maintenance-form');h.writes.at(-1).resolve({message:'归档完成',archive_id:archive,records:512,bytes:67108864,active_after:{count:1,bytes:512},health:{state:'protected',files:{'rankings.dat':{}}},disk_bytes_released:0});
   await new Promise(resolve=>setImmediate(resolve));h.reads.at(-1).resolve({...saved,health:{state:'protected'},storage:{...saved.storage,active_count:1,active_bytes:512,bytes:512}});await done;
@@ -78,40 +70,40 @@ async function verifyMaintenance(){
   confirm(h,'continue');assert(h.get('#global-history-maintenance-submit').disabled);confirm(h,'cancel');assert(!h.get('#global-history-maintenance-submit').disabled);
   const cancellation=h.submit('global-history-maintenance-form');assert.equal(h.writes.at(-1).payload.action,'maintenance-cancel');h.writes.at(-1).reject(new Error('库身份变化'));await cancellation;
   assert.equal(h.get('#global-history-maintenance-choice').value,'cancel');assert.match(h.get('#global-history-maintenance-error').textContent,/库身份变化/);
-  h.click('global-history-maintenance-close');const late=h.run('previewGlobalHistoryMaintenance(false)');h.click('global-history-maintenance-close');h.writes.at(-1).resolve(maintenance);await late;
-  assert(!h.get('#global-history-maintenance-dialog').open);assert.equal(h.run('globalHistoryMaintenance'),null,'late preview cannot reopen a closed dialog');
+  h.click('global-history-maintenance-close');const late=h.context.previewGlobalHistoryMaintenance(false);h.click('global-history-maintenance-close');h.writes.at(-1).resolve(maintenance);await late;
+  assert(!h.get('#global-history-maintenance-dialog').open);assert.equal(h.context.globalHistoryMaintenance,null,'late preview cannot reopen a closed dialog');
   await preview(h);confirm(h);const oldReceipt=h.submit('global-history-maintenance-form');h.get('#global-history-result').textContent='new context result';h.context.state.backup_context='context-2';
   h.writes.at(-1).resolve({message:'old success',archive_id:archive,health:{state:'protected'}});await oldReceipt;
   assert.equal(h.get('#global-history-result').textContent,'new context result');assert(h.get('#global-history-maintenance-dialog').open);assert.equal(h.get('#global-history-maintenance-choice').value,'retain-local');
 }
 async function verifyIndependentArchiveFiles(){
-  const h=harness();h.load('global-history.js');await read(h,{...saved,archive});
+  const h=harness();h.context.panel.globalHistory.initGlobalHistory();await read(h,{...saved,archive});
   assert.equal(h.get('#global-history-archive').value,archive);assert.match(h.get('#global-history-storage').textContent,/所选归档 512 份/);
-  const opening=h.run(`previewGlobalHistory('${id}')`);assert.deepEqual(h.writes.at(-1).payload.selected,['rankings.dat']);assert.equal(h.writes.at(-1).payload.archive,archive);
+  const opening=h.context.previewGlobalHistory(id);assert.deepEqual(h.writes.at(-1).payload.selected,['rankings.dat']);assert.equal(h.writes.at(-1).payload.archive,archive);
   h.writes.at(-1).resolve({id,library,context:'context-1',expected:'restore-selected',target_root:'synthetic/saves',message:'只恢复健康文件',files:[{name:'rankings.dat',valid:true,source:row.files['rankings.dat'].summary,target_exists:true}]});await opening;
-  h.query('[data-global-restore-name]')[0].checked=true;h.get('#global-history-version').checked=true;h.get('#global-history-confirm').checked=true;h.run('renderGlobalHistoryControls()');
+  h.query('[data-global-restore-name]')[0].checked=true;h.get('#global-history-version').checked=true;h.get('#global-history-confirm').checked=true;h.context.renderGlobalHistoryControls();
   const restore=h.submit('global-history-restore-form');assert.deepEqual(h.writes.at(-1).payload.selected,['rankings.dat']);assert.deepEqual(h.writes.at(-1).payload.choices,{'rankings.dat':'replace'});assert.equal(h.writes.at(-1).payload.archive,archive);
   h.writes.at(-1).reject(new Error('source changed'));await restore;assert(h.query('[data-global-restore-name]')[0].checked);
-  await h.run(`exportGlobalHistory('${id}',null,['rankings.dat'])`);assert.deepEqual(h.writes.at(-1).payload.selected,['rankings.dat']);assert.equal(h.writes.at(-1).payload.archive,archive);assert.equal(h.downloads.length,1);
-  await h.run("exportGlobalHistory(null,null,null,'archive-export')");assert.equal(h.writes.at(-1).payload.action,'archive-export');assert.equal(h.writes.at(-1).payload.archive,archive);
-  await h.run(`exportGlobalHistory('${'d'.repeat(64)}',null,null,'damaged-export')`);assert.equal(h.writes.at(-1).payload.action,'damaged-export');
-  h.run(`openGlobalHistoryPortable('${id}')`);assert.equal(h.query('[data-global-portable-name]').find(input=>input.dataset.globalPortableName==='badges.dat').disabled,true);
+  await h.context.exportGlobalHistory(id,null,['rankings.dat']);assert.deepEqual(h.writes.at(-1).payload.selected,['rankings.dat']);assert.equal(h.writes.at(-1).payload.archive,archive);assert.equal(h.downloads.length,1);
+  await h.context.exportGlobalHistory(null,null,null,'archive-export');assert.equal(h.writes.at(-1).payload.action,'archive-export');assert.equal(h.writes.at(-1).payload.archive,archive);
+  await h.context.exportGlobalHistory('d'.repeat(64),null,null,'damaged-export');assert.equal(h.writes.at(-1).payload.action,'damaged-export');
+  h.context.openGlobalHistoryPortable(id);assert.equal(h.query('[data-global-portable-name]').find(input=>input.dataset.globalPortableName==='badges.dat').disabled,true);
   const healthy=h.query('[data-global-portable-name]').find(input=>input.dataset.globalPortableName==='rankings.dat');healthy.checked=true;h.get('#global-history-export-version').checked=true;
-  h.run('renderGlobalHistoryControls()');assert(!h.get('#global-history-portable-export').disabled);
-  let resolveDownload;h.context.fetch=()=>new Promise(resolve=>resolveDownload=resolve);const oldDownload=h.run(`exportGlobalHistory('${id}',null,['rankings.dat'])`);
+  h.context.renderGlobalHistoryControls();assert(!h.get('#global-history-portable-export').disabled);
+  let resolveDownload;h.context.fetch=()=>new Promise(resolve=>resolveDownload=resolve);const oldDownload=h.context.exportGlobalHistory(id,null,['rankings.dat']);
   h.get('#global-history-archive').value='';resolveDownload({ok:true,blob:async()=>({})});await oldDownload;assert.equal(h.downloads.length,3,'old archive response cannot download in a new scope');assert(healthy.checked);
-  h.run('renderGlobalHistoryControls()');assert(h.get('#global-history-portable-export').disabled);
-  const stale=h.run('loadGlobalHistory(true)');h.get('#global-history-archive').value=archive;const current=h.run('loadGlobalHistory(true)');
+  h.context.renderGlobalHistoryControls();assert(h.get('#global-history-portable-export').disabled);
+  const stale=h.context.loadGlobalHistory(true);h.get('#global-history-archive').value=archive;const current=h.context.loadGlobalHistory(true);
   h.reads.at(-1).resolve({...saved,archive});await current;h.reads.at(-2).resolve({...saved,health:{state:'protected',error:'stale status'}});await stale;
-  assert.equal(h.run('globalHistoryState.archive'),archive);assert(!h.get('#global-history-health').textContent.includes('stale status'));
-  const candidates=harness();candidates.load('global-history.js');await read(candidates,{...saved,history:[{...row,files:{...row.files,'badges.dat':{valid:true,summary:{badges:3},error:''}}}]});
-  const both=candidates.run(`previewGlobalHistory('${id}')`);assert.deepEqual(candidates.writes.at(-1).payload.selected,['badges.dat','rankings.dat']);
+  assert.equal(h.context.globalHistoryState.archive,archive);assert(!h.get('#global-history-health').textContent.includes('stale status'));
+  const candidates=harness();candidates.context.panel.globalHistory.initGlobalHistory();await read(candidates,{...saved,history:[{...row,files:{...row.files,'badges.dat':{valid:true,summary:{badges:3},error:''}}}]});
+  const both=candidates.context.previewGlobalHistory(id);assert.deepEqual(candidates.writes.at(-1).payload.selected,['badges.dat','rankings.dat']);
   candidates.writes.at(-1).resolve({id,library,context:'context-1',expected:'both-files',files:[{name:'badges.dat',valid:true,source:{badges:3}},{name:'rankings.dat',valid:true,source:row.files['rankings.dat'].summary}]});await both;
   candidates.query('[data-global-restore-name]').find(input=>input.dataset.globalRestoreName==='rankings.dat').checked=true;candidates.get('#global-history-version').checked=true;candidates.get('#global-history-confirm').checked=true;
   const onlyOne=candidates.submit('global-history-restore-form');assert.deepEqual(candidates.writes.at(-1).payload.selected,['badges.dat','rankings.dat']);assert.deepEqual(candidates.writes.at(-1).payload.choices,{'badges.dat':'keep','rankings.dat':'replace'});candidates.writes.at(-1).reject(new Error('preserve selections'));await onlyOne;
 }
 async function verifyRecoveryAndDamagedArchives(){
-  const h=harness();h.load('global-history.js');await read(h);
+  const h=harness();h.context.panel.globalHistory.initGlobalHistory();await read(h);
   for(const result of [null,{pending:false}]){await preview(h,true,result);assert(!h.get('#global-history-maintenance-dialog').open);assert.match(h.get('#global-history-error').textContent,/没有未完成/);}
   await preview(h,true,{pending:true,id:archive,state:'continuing',expected:'resume-fresh',can_continue:true,can_cancel:true,message:'原件仍保留'});
   confirm(h,'continue');const continuing=h.submit('global-history-maintenance-form');assert.equal(h.writes.at(-1).payload.action,'maintenance-continue');h.writes.at(-1).reject(new Error('changed source'));await continuing;
@@ -124,23 +116,23 @@ async function verifyRecoveryAndDamagedArchives(){
   const options=h.get('#global-history-archive').children;assert(options.find(option=>option.value===damaged1.id).disabled);assert(options.find(option=>option.value===damaged2.id).disabled);assert(!options.find(option=>option.value===archive).disabled);
   assert.match(h.get('#global-history-storage').textContent,/归档清单损坏/);assert.match(h.get('#global-history-storage').textContent,/未完成关联/);
   assert.match(h.get('#global-history-storage').textContent,/至少/);assert.match(h.get('#global-history-storage').textContent,/2 处保留原件未能核对/);assert.match(h.get('#global-history-storage').textContent,/数量\/字节未知（未完整核验）/);
-  h.get('#global-history-archive').value=archive;await read(h,{...saved,archive,archives:[damaged1,...saved.archives,damaged2]});assert.equal(h.run('globalHistoryState.archive'),archive);
+  h.get('#global-history-archive').value=archive;await read(h,{...saved,archive,archives:[damaged1,...saved.archives,damaged2]});assert.equal(h.context.globalHistoryState.archive,archive);
 }
 async function verifyHelp(){
-  const h=harness();h.load('help.js');h.context.privateFixture={application_version:'1.0',reference_version:'4.0.2',platform:'Windows',
+  const h=harness();h.context.panel.help.initHelp();h.context.privateFixture={application_version:'1.0',reference_version:'4.0.2',platform:'Windows',
     backup:{state:'protected',has_problem:false,last_save_protected:true,global_history:{state:'blocked',has_problem:true,last_save_protected:false,error:'private-path token',directory:'private-path',note:'private-note',files:{data:'private-save'}}}};
-  const diagnostic=JSON.parse(h.run('diagnosticText(privateFixture)'));
+  const diagnostic=JSON.parse(h.context.diagnosticText(h.context.privateFixture));
   assert.deepEqual(diagnostic.backup.global_history,{state:'blocked',has_problem:true,last_save_protected:false});
   for(const secret of ['private-path','private-note','private-save','token','directory','error'])assert(!JSON.stringify(diagnostic).includes(secret));
   h.context.privateFixture.backup.global_history={state:'C:/personal/token',has_problem:'private-note',last_save_protected:42};
-  assert.deepEqual(JSON.parse(h.run('diagnosticText(privateFixture)')).backup.global_history,{state:'unknown',has_problem:null,last_save_protected:null});
+  assert.deepEqual(JSON.parse(h.context.diagnosticText(h.context.privateFixture)).backup.global_history,{state:'unknown',has_problem:null,last_save_protected:null});
   for(const state of ['warning','blocked','failed','timeout','unavailable']){
-    const reading=h.run('loadHelp()');h.reads.at(-1).resolve({application_version:'1.0',reference_version:'4.0.2',reading_state:'saved',next_steps:[],diagnostic:{backup:{state:'protected',global_history:{state,has_problem:true,last_save_protected:false}}}});await reading;
+    const reading=h.context.loadHelp();h.reads.at(-1).resolve({application_version:'1.0',reference_version:'4.0.2',reading_state:'saved',next_steps:[],diagnostic:{backup:{state:'protected',global_history:{state,has_problem:true,last_save_protected:false}}}});await reading;
     const next=h.get('#help-next');assert(!next.innerHTML.includes('当前没有发现'));assert.equal(next.children.length,1);await next.children[0].querySelector('button').click();assert.equal(h.navigations.at(-1),'backups');
   }
 }
 async function verifyHistorySelectionAndFocus(){
-  const h=harness();h.load('global-history.js');
+  const h=harness();h.context.panel.globalHistory.initGlobalHistory();
   const history=Array.from({length:512},(_,index)=>({...row,id:index.toString(16).padStart(64,'0'),time:1791288000+index*86400,files:{'rankings.dat':{valid:true,integrity:'verified',summary:{total:index,won:0,records:0,daily_history:0}}}}));
   history[511]={...history[511],files:{'badges.dat':{valid:false,integrity:'damaged',error:'目标原件损坏'},'rankings.dat':{valid:true,integrity:'verified',summary:{total:511,won:0,records:0,daily_history:0}}}};
   const raw={...row,id:'f'.repeat(64),files:{'badges.dat':{valid:false,integrity:'verified',summary:null}}};
@@ -174,4 +166,4 @@ async function verifyHistorySelectionAndFocus(){
   h.query('[data-global-history-preview]')[0].focus();await read(h,{...saved,archive,history:[{...row,files:{'badges.dat':{valid:false,integrity:'damaged'}}}]});assert.equal(h.context.document.activeElement,h.get('#global-history-search'),'a disabled action is not refocused');
   assert.equal(h.writes.length,0,'querying and focus restoration do not write or restore files');
 }
-(async()=>{await verifyMaintenance();await verifyIndependentArchiveFiles();await verifyRecoveryAndDamagedArchives();await verifyHelp();await verifyHistorySelectionAndFocus();console.log('PASS: global history maintenance/recovery, independent archive files, full-collection search/file/health filters, poll focus, stale receipts, and private help diagnostics (production JS VM only)');})().catch(error=>{console.error(error);process.exitCode=1;});
+await (async()=>{await verifyMaintenance();await verifyIndependentArchiveFiles();await verifyRecoveryAndDamagedArchives();await verifyHelp();await verifyHistorySelectionAndFocus();console.log('PASS: global history maintenance/recovery, independent archive files, full-collection search/file/health filters, poll focus, stale receipts, and private help diagnostics (production JS VM only)');})().catch(error=>{console.error(error);process.exitCode=1;});
