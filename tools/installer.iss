@@ -8,7 +8,7 @@
   #ifdef AppVersion
     #define MyAppVersion AppVersion
   #else
-    #define MyAppVersion "0.7.8"
+    #define MyAppVersion "0.8.0"
   #endif
 #endif
 
