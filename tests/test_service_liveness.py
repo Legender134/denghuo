@@ -106,7 +106,7 @@ class ServiceLivenessTests(unittest.TestCase):
             self.assertEqual(snapshot['data']['hero']['hp'], 17)
             self.assertEqual(snapshot['slot_state'], 'valid')
             row, = snapshot['slots']
-            self.assertEqual(row, list_slots(self.root)[0])
+            self.assertEqual(row, list_slots(self.root.resolve())[0])
             self.assertEqual(row['modified'], snapshot['modified'])
             self.assertTrue(row['valid'])
             self.assertEqual((row['state'],row['hero_class'],row['hp']), ('valid','MAGE',17))

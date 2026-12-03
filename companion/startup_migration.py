@@ -18,15 +18,27 @@ def _sync_migration_directory(path):
     if os.name != 'nt':
         sync_directory(path)
         return
-    import _winapi
+    import ctypes
+    from ctypes import wintypes
     import msvcrt
-    # Open a directory for FlushFileBuffers, allowing other users to read,
-    # write and rename it (FILE_FLAG_BACKUP_SEMANTICS and FILE_SHARE_*).
-    handle = _winapi.CreateFile(str(path), _winapi.GENERIC_WRITE, 7, 0, _winapi.OPEN_EXISTING, 0x02000000, 0)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    create = kernel.CreateFileW
+    create.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    create.restype = wintypes.HANDLE
+    close = kernel.CloseHandle
+    close.argtypes, close.restype = (wintypes.HANDLE,), wintypes.BOOL
+    # Open a directory for FlushFileBuffers via CreateFileW (Python 3.10's
+    # _winapi.CreateFile uses the ANSI codepage and breaks non-ASCII paths),
+    # allowing other users to read, write and rename it (GENERIC_WRITE,
+    # FILE_SHARE_READ|WRITE|DELETE, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS).
+    handle = create(str(path), 0x40000000, 0x7, None, 3, 0x02000000, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
     try:
         fd = msvcrt.open_osfhandle(handle, os.O_WRONLY)
-    except OSError:
-        _winapi.CloseHandle(handle)
+    except BaseException:
+        close(handle)
         raise
     try:
         os.fsync(fd)

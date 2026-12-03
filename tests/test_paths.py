@@ -50,6 +50,12 @@ class DataPathTests(unittest.TestCase):
             self.assertFalse(startup_migration._incomplete_migration(destination))
             self.assertEqual((destination/'backups/scope/kept.zip').read_bytes(), b'original bytes')
 
+    def test_sync_migration_directory_supports_non_ansi_unicode_paths(self):
+        with tempfile.TemporaryDirectory(prefix='denghuo-unicode-sync-') as folder:
+            target = Path(folder) / '应用数据-テスト-🧪'
+            target.mkdir()
+            startup_migration._sync_migration_directory(target)
+
     def test_incomplete_migration_retries_preserving_partial_and_accepts_unmarked_legacy(self):
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
