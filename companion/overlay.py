@@ -13,7 +13,8 @@ import webbrowser
 from .service import CST
 from .paths import ROOT
 
-BG, PANEL, FG, MUTED, GOLD = "#131b16", "#202a21", "#e7edde", "#9eb19d", "#dec38c"
+BG, PANEL, FG, MUTED, GOLD = "#101315", "#171C1F", "#ECEAE4", "#A7B0B5", "#E8B25C"
+WELL, ELEVATED, HEAL, DANGER, WARN, STALE = "#0B0D0F", "#1E2428", "#54C78A", "#F06A62", "#F2A458", "#D4B46A"
 
 
 def brief_error(message):
@@ -106,7 +107,7 @@ class Overlay:
         self.backup_status.pack(fill='x', padx=4, pady=(0, 8))
         self.hero = tk.Label(self.content, text="等待冒险", justify="left", anchor="w", wraplength=350, bg=BG, fg=FG, font=("Microsoft YaHei UI", 12, "bold"))
         self.hero.pack(fill="x", padx=4)
-        self.health = tk.Canvas(self.content, height=5, bg="#354133", highlightthickness=0)
+        self.health = tk.Canvas(self.content, height=5, bg=WELL, highlightthickness=0)
         self.health.pack(fill="x", padx=4, pady=(9, 8))
         self.compact_tip = tk.Label(self.content, text='', bg=BG, fg=GOLD, anchor='w', justify='left',
                                     wraplength=350, font=('Microsoft YaHei UI', 9))
@@ -343,7 +344,7 @@ class Overlay:
                 self.action_error_until = time.monotonic()+10
 
     def button(self, parent, title, command):
-        return tk.Button(parent, text=title, command=command, bg=PANEL, fg=GOLD, activebackground="#394335", activeforeground=FG,
+        return tk.Button(parent, text=title, command=command, bg=PANEL, fg=GOLD, activebackground=ELEVATED, activeforeground=FG,
                          relief="flat", borderwidth=0, padx=9, pady=5, cursor="hand2", font=("Microsoft YaHei UI", 9))
 
     def resize_cards(self, event):
@@ -429,7 +430,7 @@ class Overlay:
         except (ValueError, OSError, tk.TclError) as exc:
             self.action_error = str(exc)
             self.action_error_until = time.monotonic() + 8
-            self.status.configure(text=self.action_error, fg="#edafa0")
+            self.status.configure(text=self.action_error, fg=DANGER)
 
     def set_pin(self):
         self.native_ui.change_connection({"always_on_top": self.pin_var.get()})
@@ -512,7 +513,7 @@ class Overlay:
             global_label = ('成就' if name == 'badges.dat' else '排行榜')+'已备份'
         self.backup_status.configure(text=label+('\n'+brief_error(backup['error']) if backup.get('error') else '')
             + ('\n'+global_label if global_label else ''),
-            fg='#edafa0' if backup.get('state') == 'blocked' or global_health.get('state') in ('blocked', 'warning') else MUTED)
+            fg=DANGER if backup.get('state') == 'blocked' or global_health.get('state') in ('blocked', 'warning') else MUTED)
         if snap.get('waiting_for_save'):
             status = '已准备好 · 等待游戏保存后自动连接'
         elif snap["error"]:
@@ -532,7 +533,7 @@ class Overlay:
         action_error = self.action_error and time.monotonic() < self.action_error_until
         display_status = brief_error(self.action_error if action_error else status) if action_error or snap['error'] else status
         self.status.configure(text=display_status,
-                              fg="#edafa0" if action_error or snap["error"] else GOLD if snap["stale"] else MUTED)
+                              fg=DANGER if action_error or snap["error"] else STALE if snap["stale"] else MUTED)
         key = (snap["revision"], snap["error"], snap['stale'], self.compact)
         if data:
             hero = data["hero"]
@@ -542,7 +543,7 @@ class Overlay:
             self.metrics.configure(text=f"基础力量 {hero['strength']:g}  ·  {hero['hunger_label']}  ·  {resources}")
             self.health.delete("all")
             ratio = max(0, min(1, hero["hp"]/hero["ht"]))
-            self.health.create_rectangle(0, 0, self.health.winfo_width()*ratio, 5, fill="#e2a18d" if ratio<.5 else "#90b998", outline="")
+            self.health.create_rectangle(0, 0, self.health.winfo_width()*ratio, 5, fill=DANGER if ratio<.5 else HEAL, outline="")
         else:
             self.hero.configure(text="直接开始游戏即可" if snap.get('waiting_for_save') else "等待可读的冒险状态")
             self.metrics.configure(text="自动跟随最新存档，无需先配置" if snap.get('waiting_for_save') else "可先查数值，或在「完整面板」中处理连接问题")
@@ -569,12 +570,12 @@ class Overlay:
             for tip in tips:
                 card = tk.Frame(self.cards, bg=PANEL, padx=12, pady=12)
                 card.pack(fill="x", pady=(0, 9))
-                color = {"critical": "#e3a18a", "warning": GOLD, "info": "#b4c9a5"}[tip["severity"]]
+                color = {"critical": DANGER, "warning": WARN, "info": FG}[tip["severity"]]
                 if snap['stale']:
                     color = MUTED
                 wrap = max(1, self.canvas.winfo_width()-24)
                 tk.Label(card, text=tip["title"], bg=PANEL, fg=color, wraplength=wrap, justify="left", anchor="w", font=("Microsoft YaHei UI", 10, "bold")).pack(fill="x")
-                tk.Label(card, text=tip["body"], bg=PANEL, fg="#a5b79e", wraplength=wrap, justify="left", anchor="w", font=("Microsoft YaHei UI", 9)).pack(fill="x", pady=(6, 0))
+                tk.Label(card, text=tip["body"], bg=PANEL, fg=MUTED, wraplength=wrap, justify="left", anchor="w", font=("Microsoft YaHei UI", 9)).pack(fill="x", pady=(6, 0))
             try:
                 fallback_decisions = self.session.decisions(snap)
                 for risk in fallback_decisions['risks']:

@@ -156,7 +156,52 @@ export function createReferences(modules) {
     return selected?`<button type="button" class="reference-link" data-encyclopedia-id="${escapeHTML(selected[0])}" data-encyclopedia-name="${escapeHTML(text)}">${feature.referenceNameHTML(selected[0],text)}</button>`:escapeHTML(value);
   }
 
+  function syncLibraryCategory(){
+    const rail=dom.$('#library-chips'),select=dom.$('#library-category');
+    if(!rail||!select)return;
+    if(!rail.childElementCount)for(const option of Array.from(select.options||[])){
+      const button=env.document.createElement('button');
+      button.type='button';button.value=option.value;button.textContent=option.textContent;
+      button.addEventListener('click',()=>{
+        select.value=button.value;
+        select.dispatchEvent(new Event('change',{bubbles:true}));
+      });
+      rail.append(button);
+    }
+    for(const button of rail.children)button.setAttribute('aria-pressed',String(button.value===select.value));
+  }
+
+  function openReferenceDialog(){
+    const dialog=dom.$('#detail-dialog'),inspector=dom.$('#library-inspector');
+    if(dialog.open)return;
+    if(modules.store.view==='library'&&inspector&&typeof dialog.show==='function'&&env.window.matchMedia('(min-width: 1050px)').matches){
+      inspector.append(dialog);
+      dialog.classList.add('library-detail');
+      dialog.show();
+    }else{
+      if(dialog.classList.contains('library-detail')){
+        dialog.classList.remove('library-detail');
+        env.document.body.append(dialog);
+      }
+      dialog.showModal();
+    }
+  }
+
+  function markLibrarySelection(id,key){
+    for(const button of env.document.querySelectorAll('#view-library button[data-reference-id]')){
+      if(id&&button.dataset.referenceId===id&&button.dataset.referenceKey===key)button.setAttribute('aria-current','true');
+      else button.removeAttribute('aria-current');
+    }
+  }
+
   function initReferences() {
+    syncLibraryCategory();
+    const dialog=dom.$('#detail-dialog');
+    env.document.addEventListener('keydown',event=>{
+      if(event.key==='Escape'&&!event.defaultPrevented&&dialog?.open&&dialog.classList.contains('library-detail')&&!env.document.querySelector('dialog:modal')){
+        event.preventDefault();dialog.close();
+      }
+    });
     env.document.addEventListener('pointerover',event=>{const target=referencePreviewTrigger(event.target);if(target)void showReferencePreview(target);});
     env.document.addEventListener('focusin',event=>{const target=referencePreviewTrigger(event.target);if(target)void showReferencePreview(target);else hideReferencePreview();});
     env.document.addEventListener('pointerout',event=>{const target=referencePreviewTrigger(event.target);if(target&&!target.contains(event.relatedTarget))feature.referenceHideTimer=env.setTimeout(hideReferencePreview,160);});
@@ -177,12 +222,12 @@ export function createReferences(modules) {
       hideReferencePreview();
     },true);
     void loadReferenceImages();
-    env.document.querySelector('#detail-dialog')?.addEventListener('close',()=>{feature.detailReferenceSerial++;hideReferencePreview();});
+    env.document.querySelector('#detail-dialog')?.addEventListener('close',()=>{if(dialog.open)return;feature.detailReferenceSerial++;hideReferencePreview();markLibrarySelection(null);});
   }
 
   return Object.assign(feature, {
     setReferenceIntro, publicReferenceId, referenceImageHTML, referenceNameHTML,
     bindReferencePreview, setReferencePortrait, hydrateReference, hideReferencePreview,
-    showReferencePreview, referenceTextHTML, initReferences,
+    showReferencePreview, referenceTextHTML, syncLibraryCategory, openReferenceDialog, markLibrarySelection, initReferences,
   });
 }

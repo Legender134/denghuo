@@ -143,7 +143,22 @@ export function createFloorGuide(modules) {
     const saved=env.document.createElement('details'),heading=env.document.createElement('summary');heading.textContent=`本层保存的生物 · ${result.mobs.length} 个`;saved.append(heading);
     const container=env.document.createElement('div');container.id='floor-saved-mobs';saved.append(container);target.append(saved);
     modules.scouting.scoutingCards('floor-saved-mobs',result.mobs,result,row=>`${row.hp==null?'生命未确认':'保存生命 '+row.hp}${row.ht==null?'':' / '+row.ht} · 所列物品为随身保存记录`,'没有保存生物。');
-    const full=env.document.createElement('button');full.type='button';full.className='text-button';full.textContent='查看本层完整地图与资料';full.addEventListener('click',()=>{const captured=modules.scouting.scoutingContext();modules.app.navigate('scouting');if(captured!==modules.scouting.scoutingContext())return;modules.scouting.scoutSerial++;modules.scouting.scoutBusy=false;modules.scouting.renderScoutingCatalog(feature.floorGuide.catalog);modules.scouting.scoutContext=captured;dom.inlineError(dom.$('#scout-error'),'');const select=dom.$('#scout-floor');select.value=`${result.depth}:${result.branch}`;dom.$('#scout-reveal').checked=true;modules.scouting.scoutResult=result;modules.scouting.renderScouting(result);modules.scouting.scoutingControls();dom.$('#scout-status').textContent=result.note;});target.append(full);
+    const captured=modules.scouting.scoutingContext(),catalog=feature.floorGuide.catalog;
+    const full=env.document.createElement('button');
+    full.type='button';full.className='text-button';full.textContent='查看本层完整地图与资料';
+    full.addEventListener('click',()=>{
+      if(!feature.floorGuide.revealed||!target.contains(full)||catalog!==feature.floorGuide.catalog||captured!==modules.scouting.scoutingContext())return;
+      modules.app.navigate('scouting');modules.forecast.showForecastWorkspace(false);
+      modules.scouting.scoutSerial++;modules.scouting.scoutBusy=false;
+      modules.scouting.renderScoutingCatalog(catalog);modules.scouting.scoutContext=captured;
+      dom.inlineError(dom.$('#scout-error'),'');
+      dom.$('#scout-floor').value=`${result.depth}:${result.branch}`;
+      dom.$('#scout-reveal').checked=true;
+      modules.scouting.renderScouting(result);modules.scouting.scoutingControls();
+      dom.$('#scout-status').textContent='已揭示 · 仅存档内容';
+      dom.$('#scout-note').textContent=result.note;
+    });
+    target.append(full);
   }
 
   function initFloorGuide() {

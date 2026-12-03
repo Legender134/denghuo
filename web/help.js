@@ -34,6 +34,10 @@ export function createHelp(modules) {
       }
       for(const step of result.next_steps||[]){const row=env.document.createElement('article');row.className='support-step';row.innerHTML=`<h3>${escapeHTML(step.title)}</h3><p>${escapeHTML(step.body)}</p><button class="secondary">打开${escapeHTML(modules.app.names[step.page]||'冒险概览')}</button>`;row.querySelector('button').addEventListener('click',()=>modules.app.navigate(step.page));next.append(row);}
       dom.$('#help-shortcut-state').textContent=result.shortcut_state==='defaults-unconfirmed'?'没有读取到原生注册状态；默认快捷键仅作参考。请在游玩设置查看实际注册或占用。':'已读取桌面配置；配置值与实际注册状态分开，打开游玩设置核对是否已生效。';
+      dom.$('#help-shortcuts').innerHTML=Object.entries(result.shortcuts||{}).map(([key,chord])=>{
+        const keys=chord?chord.split('+').map(part=>`<kbd>${escapeHTML(part)}</kbd>`).join('<span aria-hidden="true">+</span>'):'已禁用';
+        return `<div><dt>${escapeHTML(modules.play.bindingLabels[key]||key)}</dt><dd>${keys}</dd></div>`;
+      }).join('');
       dom.$('#help-faq').innerHTML=(result.faq||[]).map(row=>`<details class="faq"><summary>${escapeHTML(row.title)}</summary><p>${escapeHTML(row.body)}</p><button class="secondary" data-help-page="${escapeHTML(row.page)}">打开${escapeHTML(modules.app.names[row.page]||'相关页面')}</button></details>`).join('');dom.$$('[data-help-page]').forEach(button=>button.addEventListener('click',()=>modules.app.navigate(button.dataset.helpPage)));
       feature.helpDiagnostic=diagnosticText(result.diagnostic);dom.$('#help-diagnostic').textContent=feature.helpDiagnostic;
       const links=dom.$('#help-links');links.replaceChildren();for(const link of result.links||[]){const url=modules.rules.sourceURL(link.url);if(!url)continue;const anchor=env.document.createElement('a');anchor.href=url;anchor.textContent=link.label;anchor.className='secondary';anchor.target='_blank';anchor.rel='noreferrer';links.append(anchor);}dom.inlineError(dom.$('#help-error'),'');

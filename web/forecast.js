@@ -155,12 +155,27 @@ export function createForecast(modules) {
     if(from>feature.forecastValue.maximum_depth){const note=env.document.createElement('p');note.textContent='查看起始楼层超过计算范围，请调整起始楼层或重新计算到更深处。';target.append(note);}
   }
 
+  function showForecastWorkspace(forecast){
+    dom.$('#forecast-panel').hidden=!forecast;
+    dom.$('#forecast-panel').open=forecast;
+    dom.$('#scout-generated').hidden=forecast;
+    dom.$('#scout-refresh').hidden=forecast;
+    dom.$('#forecast-tab').setAttribute('aria-pressed',String(forecast));
+    dom.$('#scout-generated-tab').setAttribute('aria-pressed',String(!forecast));
+  }
+
   function initForecast() {
+    dom.$('#forecast-tab').addEventListener('click',()=>showForecastWorkspace(true));
+    dom.$('#scout-generated-tab').addEventListener('click',()=>showForecastWorkspace(false));
+    dom.$('#forecast-panel').addEventListener('toggle',()=>{
+      const panel=dom.$('#forecast-panel');
+      if(!panel.open&&!panel.hidden){showForecastWorkspace(false);dom.$('#forecast-tab').focus();}
+    });
     for(const id of ['forecast-depth','forecast-from']){const select=dom.$('#'+id);for(let depth=1;depth<=24;depth++){const option=env.document.createElement('option');option.value=String(depth);option.textContent=`第 ${depth} 层`;select.append(option);}select.value=id==='forecast-depth'?'24':'1';}
     dom.$('#forecast-read-seed').addEventListener('click',readForecastSeed);
     dom.$('#forecast-run').addEventListener('click',runForecast);
     dom.$('#forecast-cancel').addEventListener('click',()=>cancelForecast('已取消计算，旧结果已收起。'));
-    dom.$('#forecast-hide').addEventListener('click',()=>{dom.$('#forecast-panel').open=false;});
+    dom.$('#forecast-hide').addEventListener('click',()=>{showForecastWorkspace(false);dom.$('#forecast-tab').focus();});
     dom.$('#forecast-clear').addEventListener('click',()=>{dom.$('#forecast-confirm').checked=false;cancelForecast('结果已清除');});
     for(const id of ['forecast-seed','forecast-depth'])dom.$('#'+id).addEventListener('input',()=>{feature.forecastSource=null;dom.$('#forecast-confirm').checked=false;dom.$('#forecast-origin').textContent='手填种子 · 未关联存档';cancelForecast('请确认情景后计算');});
     dom.$('#forecast-confirm').addEventListener('change',()=>{if(!dom.$('#forecast-confirm').checked)cancelForecast('已取消确认，旧结果已收起。');forecastControls();});
@@ -170,6 +185,6 @@ export function createForecast(modules) {
 
   return Object.assign(feature, {
     parseForecastSeed, refreshForecastContext, readForecastSeed, runForecast, forecastEffect,
-    forecastAccess, initForecast,
+    forecastAccess, showForecastWorkspace, initForecast,
   });
 }

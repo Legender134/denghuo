@@ -233,17 +233,93 @@ export function createCompare(modules) {
     return ['公开装备固定参考（名称对应捕获时快照；效果身份仅用于辨认，未计其额外附魔 / 诅咒收益；数值以所填支持条件为准）',...['a','b'].map(side=>{const item=references[side];return side.toUpperCase()+' · '+item.name+(item.effect_id?'；公开效果：'+item.effect_id:'')+(item.user_note?'；用户记录（非游戏事实）：'+item.user_note.title+'\n'+item.user_note.body:'');})].join('\n');
   }
 
+  function comparisonNumber(value,unit='',signed=false){
+    if(typeof value!=='number'&&(typeof value!=='string'||!/^[-+]?(?:\d*\.)?\d+(?:e[-+]?\d+)?$/i.test(value)))return String(value??'待确认');
+    const num=Number(value),multiplier=unit==='倍'||unit==='×';
+    const display=multiplier&&(num===0||Math.abs(num)>=.005)?num.toFixed(2):modules.rules.displayNumber(num);
+    return (signed&&num>0?'+':'')+display+(multiplier?'×':unit?' '+unit:'');
+  }
+
+  function comparisonMatrix(rows){
+    const minimum=rows.find(row=>row.id==='damage_min'),maximum=rows.find(row=>row.id==='damage_max');
+    let displayRows=rows;
+    if(minimum?.raw&&maximum?.raw&&minimum.unit===maximum.unit&&minimum.condition===maximum.condition){
+      const range=minimum.raw.map((low,i)=>Number.isFinite(low)&&Number.isFinite(maximum.raw[i])?[low,maximum.raw[i]]:null);
+      displayRows=[{...minimum,id:'base_damage_range',label:'基础伤害范围',raw:range,values:range.map((v,i)=>v?v.join('–'):minimum.values[i]),difference:'见范围 / 条件'},...rows.filter(row=>row!==minimum&&row!==maximum)];
+    }
+    const body=displayRows.map(row=>{
+      const ranges=(row.raw||[]).filter(pair=>Array.isArray(pair)&&pair.length===2&&pair.every(Number.isFinite));
+      const limit=Math.max(1,...ranges.flat());
+      const cell=i=>{
+        const pair=row.raw?.[i];
+        if(!ranges.includes(pair))return escapeHTML(comparisonNumber(row.values[i],row.unit));
+        const start=Math.max(1,Math.min(12,Math.floor(pair[0]/limit*12)+1));
+        const end=Math.max(start+1,Math.min(13,Math.ceil(pair[1]/limit*12)+1));
+        const fill=pair[1]>0?`<i class="range-start-${start} range-end-${end}"></i>`:'';
+        const bar=row.unit==='HP'?`<span class="damage-range" aria-hidden="true">${fill}</span>`:'';
+        return `${escapeHTML(pair.map(n=>modules.rules.displayNumber(n)).join('–')+' '+row.unit)}${bar}`;
+      };
+      const pair=i=>`<td><div class="metric-pair"><span>${cell(i)}</span><span class="metric-arrow">→</span><strong>${cell(i+1)}</strong></div></td>`;
+      let delta=comparisonNumber(row.difference,row.unit,true),benefit=0;
+      const a=row.raw?.[0],b=row.raw?.[2];
+      if(Number.isFinite(a)&&Number.isFinite(b)){
+        if(['strength_requirement','strength_deficit','attack_delay'].includes(row.id))benefit=a-b;
+        if(['accuracy_multiplier','attack_reach','damage_min','damage_max'].includes(row.id))benefit=b-a;
+      }
+      if(row.id==='sneak_allowed'&&['是','否'].includes(a)&&['是','否'].includes(b)&&a!==b){
+        benefit=b==='是'?1:-1;delta=benefit>0?'可偷袭':'失去偷袭';
+      }
+      if(ranges.includes(row.raw?.[0])&&ranges.includes(row.raw?.[2])&&row.difference!=='不适用'){
+        const change=b.map((value,i)=>value-a[i]);
+        delta=change.map(n=>comparisonNumber(n,'',true)).join(' / ')+' '+(row.unit||'');
+        if(row.unit==='HP'&&(change.every(n=>n>=0)||change.every(n=>n<=0)))benefit=change[0]+change[1];
+      }
+      return `<tr><th scope="row">${escapeHTML(row.label)}</th>${pair(0)}${pair(2)}<td><span class="metric-delta${benefit>0?' gain':benefit<0?' loss':''}">${escapeHTML(delta)}</span></td></tr>`;
+    }).join('');
+    return `<div class="table-scroll comparison-matrix" tabindex="0" aria-label="装备数值对比"><table><thead><tr><th>对比指标</th><th>A · 当前 → 升级一次</th><th>B · 当前 → 升级一次</th><th>当前 B − A</th></tr></thead><tbody>${body}</tbody></table></div>`;
+  }
+
+  function comparisonOverview(result,references){
+    const metric=(rows,id)=>rows?.find(cell=>cell.id===id)?.raw;
+    const crossed=[];
+    const cards=result.choices.map((choice,index)=>{
+      const side=index?'b':'a',letter=side.toUpperCase(),deficit=metric(choice.current_metrics,'strength_deficit');
+      const requirement=metric(choice.current_metrics,'strength_requirement');
+      const branches=choice.upgrade_branches?.length?choice.upgrade_branches:[{metric_rows:choice.upgraded_metrics}];
+      if(deficit>0&&!choice.upgrade_pending&&branches.every(branch=>metric(branch.metric_rows,'strength_deficit')===0))crossed.push(letter);
+      const origin=feature.compareResultFields?.['level_'+side]||'来源待确认';
+      const [tone,label]=modules.rules.parameterSource(origin);
+      const strength=Number.isFinite(deficit)?`<span class="threshold ${deficit?'short':'met'}">${deficit?'力量缺口 '+deficit:'力量已达标'}${Number.isFinite(requirement)?' · 需求 '+requirement:''}</span>`:'';
+      const name=references?.[side]?.name||choice.name;
+      const level=Number.isFinite(choice.level)?(choice.level>=0?'+':'')+choice.level:'待确认';
+      return `<article class="duel-card">${modules.references.referenceImageHTML(choice.id||references?.[side]?.id,name,true)}<div><span class="duel-side">${letter}</span> <strong>${escapeHTML(choice.name)} ${escapeHTML(level)}</strong> <span class="source-badge" data-source="${tone}" title="${escapeHTML(origin)}">${label}</span><div>${strength}</div><small>${escapeHTML(result.explanation?.choices?.[index]?.summary||origin)}</small></div></article>`;
+    });
+    const branchNotes=result.choices.flatMap((choice,i)=>choice.upgrade_branches?.length>1?[(i?'B':'A')+' 的升级列按「'+choice.upgrade_branches[0].condition+'」显示，其余分支见完整依据。']:[]);
+    const title=crossed.length?crossed.join('、')+' 升级一次可跨越力量门槛':'当前取舍';
+    return `<div class="duel">${cards[0]}<b class="duel-vs" aria-hidden="true">VS</b>${cards[1]}</div><section class="duel-conclusion${crossed.length?' achieved':''}"><h3>${escapeHTML(title)}</h3><p>${escapeHTML(result.explanation?.tradeoff||'按所填条件比较两件装备。')}</p>${branchNotes.map(note=>`<p class="muted">${escapeHTML(note)}</p>`).join('')}</section>`;
+  }
+
   function renderComparisonResult(result,references=feature.compareResultReferences){
     const signed=n=>n===null?'待确认':n>=0?'+'+n:String(n),upgraded=choice=>choice.upgraded_level===undefined?choice.level+1:choice.upgraded_level,[a,b]=result.choices;
     const columns=['数值与单位',`${a.name} ${signed(a.level)}`,`${a.name} 升级后 ${signed(upgraded(a))}`,`${b.name} ${signed(b.level)}`,`${b.name} 升级后 ${signed(upgraded(b))}`,'B 相对 A（当前）'];
     const explanation=result.explanation;
     const boundary=[...new Set([result.notice,explanation?.boundary].filter(Boolean))].join(' ');
-    const current=(references?`<pre class="user-note">${escapeHTML(comparisonReferencesText(references))}</pre>`:'')+result.choices.map((choice,index)=>choice.character_scene?`<article class="resource-card"><h3>${index?'B':'A'} · 角色力量条件</h3><p>${escapeHTML(modules.character.characterSummary(choice.character_scene))}</p><p>升级后：${escapeHTML(choice.upgrade_pending?'注魔条件未确认，升级后力量参考待核对':modules.character.characterSummary(choice.upgraded_character_scene))}</p><p class="muted">${escapeHTML(choice.character_scene.replacement)}；${escapeHTML(choice.character_scene.assumption)}</p></article>`:'').join('')+(explanation?`<section class="comparison-explanation"><h3>按条件看当前与升级变化</h3><p>${escapeHTML(explanation.tradeoff)}</p><div class="restore-comparison">${explanation.choices.map(choice=>`<article class="resource-card"><h3>${escapeHTML(choice.choice)} · ${escapeHTML(choice.name)}</h3><p>${escapeHTML(choice.summary)}</p><p class="muted">${escapeHTML(choice.timing_and_accuracy)}</p><ul>${choice.upgrade_changes.map(change=>`<li>${escapeHTML(change.label)}：${escapeHTML(modules.rules.displayNumber(change.before))} → ${escapeHTML(modules.rules.displayNumber(change.after))} ${escapeHTML(change.unit||'')}</li>`).join('')}</ul>${comparisonConditionsHTML(choice.upgrade_changes)}</article>`).join('')}</div></section>`:'')+
-      (['weapon','armor'].includes(result.family)?`<p class="muted">伤害和防御是随机范围；命中倍率不是最终命中概率。普通未硬化附魔的损失风险参考：A ${escapeHTML(a.upgrade_risk??'—')}%，B ${escapeHTML(b.upgrade_risk??'—')}%。实际注魔与硬化条件见下方分支；其他附魔、护甲蜕变天赋请查升级卷轴。</p>`:'')+
-      `<details class="comparison-current"><summary>完整数值与适用条件</summary>`+modules.rules.exampleHTML({title:'当前与升级一次后的条件数值',columns,rows:result.rows.map(r=>[`${r.label}${r.unit?'（'+r.unit+'）':''}`,...r.values,r.difference]),note:boundary})+
-      `<details><summary>逐项生效条件与单位</summary>${result.rows.map(row=>`<p>${escapeHTML(row.label)}${row.unit?'（'+escapeHTML(row.unit)+'）':''}：${escapeHTML(row.condition||'见所填条件')}</p>`).join('')}</details>`+
-      result.choices.map((choice,index)=>choice.after_curse_removed&&!choice.upgrade_branches?.length?modules.rules.exampleHTML({title:`${index?'B':'A'} · 升级后已解咒的条件分支（不保证成功）`,values:choice.after_curse_removed,note:'法杖/戒指每次升级有1/3概率解咒；上表使用保持诅咒分支，本表只在实际解除时适用。'}):'').join('')+result.choices.map((choice,index)=>comparisonBranchesHTML(choice.upgrade_branches,`${index?'B':'A'} · 升级一次的条件分支`)).join('')+'</details>';
-    dom.$('#compare-result').innerHTML=renderPlanningResult(result.planning)+(result.planning?`<details class="comparison-current"><summary>查看当前与升级一次的完整比较</summary>${current}</details>`:current);
+    const characters=result.choices.map((choice,index)=>choice.character_scene?`<p>${index?'B':'A'} · ${escapeHTML(modules.character.characterSummary(choice.character_scene))} · 升级后 ${escapeHTML(choice.upgrade_pending?'待确认':modules.character.characterSummary(choice.upgraded_character_scene))} · ${escapeHTML(choice.character_scene.replacement)} · ${escapeHTML(choice.character_scene.assumption)}</p>`:'').join('');
+    const rawRows=result.rows.map(row=>{
+      const phases=row.values.map((value,i)=>{
+        const raw=row.raw?.[i];
+        return Array.isArray(raw)?raw.join('–'):String(raw??value);
+      });
+      return `<tr><th scope="row">${escapeHTML(row.label)} ${escapeHTML(row.unit||'')}</th>${[...phases,row.difference].map(v=>`<td>${escapeHTML(v)}</td>`).join('')}</tr>`;
+    }).join('');
+    const details=`<details class="comparison-current"><summary>完整数值与适用条件</summary><p>${escapeHTML(boundary)}</p>${characters}${references?`<pre class="user-note">${escapeHTML(comparisonReferencesText(references))}</pre>`:''}
+      <div class="table-scroll" tabindex="0" aria-label="原始精度"><table><thead><tr>${columns.map(c=>`<th>${escapeHTML(c)}</th>`).join('')}</tr></thead><tbody>${rawRows}</tbody></table></div>
+      ${comparisonConditionsHTML(result.rows)}
+      ${(explanation?.choices||[]).map((choice,i)=>choice.timing_and_accuracy?`<p><strong>${i?'B':'A'}</strong> · ${escapeHTML(choice.timing_and_accuracy)}</p>`:'').join('')}
+      ${result.choices.map((choice,i)=>choice.after_curse_removed&&!choice.upgrade_branches?.length?modules.rules.exampleHTML({title:`${i?'B':'A'} · 升级后已解咒的条件分支（不保证成功）`,values:choice.after_curse_removed,note:'法杖和戒指每次升级有 1/3 概率解咒。'}):'').join('')}
+      ${result.choices.map((choice,i)=>comparisonBranchesHTML(choice.upgrade_branches,`${i?'B':'A'} · 升级一次的条件分支`)).join('')}</details>`;
+    const risk=['weapon','armor'].includes(result.family)?`<p class="muted">命中倍率不是最终命中概率。普通未硬化附魔的损失风险参考 · A ${escapeHTML(a.upgrade_risk??'—')}% / B ${escapeHTML(b.upgrade_risk??'—')}%。</p>`:'';
+    dom.$('#compare-result').innerHTML=comparisonOverview(result,references)+comparisonMatrix(result.rows)+risk+renderPlanningResult(result.planning)+details;
     const text=[`游戏资料 ${result.version}`,result.notice,...result.choices.flatMap((choice,index)=>[`${index?'B':'A'} ${choice.name} ${signed(choice.level)} 当前`,feature.cellsText(choice.current_metrics),`升级一次 ${signed(upgraded(choice))}`,feature.cellsText(choice.upgraded_metrics),...(choice.after_curse_removed&&!choice.upgrade_branches?.length?['已解咒条件分支（不保证）',feature.cellsText(choice.after_curse_removed)]:[]),...comparisonBranchesText(choice.upgrade_branches)]),...result.rows.map(row=>`${row.label}：B-A ${row.difference} ${row.unit||''}；${row.condition||''}`)];
     for(const [index,choice] of result.choices.entries())if(choice.character_scene)text.push(`${index?'B':'A'} 角色条件：${modules.character.characterSummary(choice.character_scene)}；${choice.character_scene.replacement}；升级后：${choice.upgrade_pending?'待确认注魔条件':modules.character.characterSummary(choice.upgraded_character_scene)}`);
     if(result.planning){text.push(`投入模式 ${result.planning.mode==='min_strength'?'最小力量门槛':'完整投入'}，卷轴预算 ${result.planning.upgrade_budget}，拟投入力量药剂 ${result.planning.strength_budget}，有效力量 ${result.planning.effective_strength}`,result.planning.notice);for(const choice of result.planning.choices)for(const row of choice.alternatives||[]){text.push(`${choice.name} 投入${row.upgrades}张卷轴，最终等级${row.level}，剩余${row.remaining_upgrades}张，拟投入力量药剂${row.spent_strength}瓶，剩余${row.remaining_strength}瓶`,feature.cellsText(row.metric_rows),...(row.changes||[]).map(c=>`${c.label}变化：${c.before} → ${c.after}；Δ ${c.difference} ${c.unit||''}；${c.condition||''}`),...(row.after_curse_removed&&!row.upgrade_branches?.length?['已解咒条件分支（不保证）',feature.cellsText(row.after_curse_removed)]:[]),...comparisonBranchesText(row.upgrade_branches));}}
@@ -264,7 +340,7 @@ export function createCompare(modules) {
     const summary=(choice,index)=>`<article class="resource-card"><h3>${index?'B':'A'} · ${escapeHTML(choice.name)}</h3>${choice.upgrade_pending?'<p>先确认诅咒注魔条件，最小力量门槛尚未计算。</p>':choice.needed_upgrades!==undefined?`<p>最小力量门槛需 ${choice.needed_upgrades===null?'超出等级范围':escapeHTML(choice.needed_upgrades)+' 张卷轴'}；${choice.within_budget?'预算足够达标':'预算内仍有力量缺口'}。</p>`:''}<p>最终等级 ${choice.planned_level===null?'待确认':escapeHTML(choice.planned_level)} · 投入 ${escapeHTML(choice.spent_upgrades)} 张卷轴 · 剩余 ${escapeHTML(choice.remaining_upgrades)} 张。</p><p class="muted">${escapeHTML(choice.explanation)}</p></article>`;
     const tables=choices.map((choice,index)=>{
       const alternatives=choice.alternatives||[],cells=choice.metric_rows||[],labels=cells.map(c=>c.label);
-      return `<article class="resource-card budget-table"><h3>${index?'B':'A'} · ${escapeHTML(choice.name)} · 预算内各投入</h3>${alternatives.length?modules.rules.exampleHTML({title:'完整数值与相对当前变化',columns:['投入卷轴','最终等级','剩余卷轴','投入力量药剂','剩余拟投入药剂',...cells.map(c=>c.label+(c.unit?'（'+c.unit+'）':''))],rows:alternatives.map(row=>[row.upgrades,row.level,row.remaining_upgrades,row.spent_strength,row.remaining_strength,...labels.map(label=>{const c=row.metric_rows.find(c=>c.label===label),change=row.changes.find(c=>c.label===label);return c?`${c.value}${change?'；Δ '+change.difference:''}`:'不适用';})])}):'<p>此条件下暂无可确认的投入结果，请先核对上方提示。</p>'}${comparisonConditionsHTML(cells)}<details><summary>选定模式的规划后数值</summary>${modules.rules.exampleHTML({title:'规划后数值',values:cells,compact_conditions:true})}</details>${alternatives.some(row=>row.after_curse_removed&&!row.upgrade_branches?.length)?`<details><summary>各投入下已解咒的条件分支（非保证）</summary>${alternatives.filter(row=>row.after_curse_removed).map(row=>modules.rules.exampleHTML({title:`投入 ${row.upgrades} 张 · 等级 ${row.level} · 已解咒`,values:row.after_curse_removed,compact_conditions:true})).join('')}</details>`:''}${alternatives.some(row=>row.upgrade_branches?.length>1)?`<details><summary>各投入下的等级与条件分支</summary>${alternatives.map(row=>comparisonBranchesHTML(row.upgrade_branches,`投入 ${row.upgrades} 张卷轴`)).join('')}</details>`:''}${alternatives.some(row=>row.character_scene)?`<details><summary>每个投入的角色力量来源</summary>${alternatives.filter(row=>row.character_scene).map(row=>`<p>投入 ${escapeHTML(row.upgrades)} 张：${escapeHTML(modules.character.characterSummary(row.character_scene))}；${escapeHTML(row.character_scene.replacement)}</p>`).join('')}</details>`:''}</article>`;
+      return `<article class="resource-card budget-table"><h3>${index?'B':'A'} · ${escapeHTML(choice.name)} · 预算内各投入</h3>${alternatives.length?modules.rules.exampleHTML({title:'完整数值与相对当前变化',columns:['投入卷轴','最终等级','剩余卷轴','投入力量药剂','剩余拟投入药剂',...cells.map(c=>c.label+(c.unit?'（'+c.unit+'）':''))],rows:alternatives.map(row=>[row.upgrades,row.level,row.remaining_upgrades,row.spent_strength,row.remaining_strength,...labels.map(label=>{const c=row.metric_rows.find(c=>c.label===label),change=row.changes.find(c=>c.label===label);return c?`${comparisonNumber(c.value)}${change?'；Δ '+comparisonNumber(change.difference,'',true):''}`:'不适用';})])}):'<p>此条件下暂无可确认的投入结果，请先核对上方提示。</p>'}${comparisonConditionsHTML(cells)}<details><summary>选定模式的规划后数值</summary>${modules.rules.exampleHTML({title:'规划后数值',values:cells,compact_conditions:true})}</details>${alternatives.some(row=>row.after_curse_removed&&!row.upgrade_branches?.length)?`<details><summary>各投入下已解咒的条件分支（非保证）</summary>${alternatives.filter(row=>row.after_curse_removed).map(row=>modules.rules.exampleHTML({title:`投入 ${row.upgrades} 张 · 等级 ${row.level} · 已解咒`,values:row.after_curse_removed,compact_conditions:true})).join('')}</details>`:''}${alternatives.some(row=>row.upgrade_branches?.length>1)?`<details><summary>各投入下的等级与条件分支</summary>${alternatives.map(row=>comparisonBranchesHTML(row.upgrade_branches,`投入 ${row.upgrades} 张卷轴`)).join('')}</details>`:''}${alternatives.some(row=>row.character_scene)?`<details><summary>每个投入的角色力量来源</summary>${alternatives.filter(row=>row.character_scene).map(row=>`<p>投入 ${escapeHTML(row.upgrades)} 张：${escapeHTML(modules.character.characterSummary(row.character_scene))}；${escapeHTML(row.character_scene.replacement)}</p>`).join('')}</details>`:''}</article>`;
     }).join('');
     return `<section class="comparison-explanation"><h3>预算规划 · ${planning.mode==='min_strength'?'最小力量门槛':'完整投入 0 到预算'}</h3><p>升级卷轴预算 ${escapeHTML(planning.upgrade_budget)} · 拟投入力量药剂 ${escapeHTML(planning.strength_budget)} · 规划有效力量 ${escapeHTML(planning.effective_strength)}。未实际消耗资源。</p><div class="restore-comparison">${choices.map(summary).join('')}</div><div class="restore-comparison">${tables}</div><p class="muted">${escapeHTML(planning.notice)}</p></section>`;
   }
@@ -303,7 +379,7 @@ export function createCompare(modules) {
     for(const key of ['base_accuracy','evasion','dr_min','dr_max'])dom.$('#compare-target-'+key).value=params.target_context?.[key]??'';
     feature.compareRequest++;feature.comparePending=false;dom.$('#compare-submit').disabled=false;
     dom.$('#equipment-comparison').querySelectorAll('input,select').forEach(input=>input.disabled=false);
-    feature.compareDirty=true;feature.compareError='';dom.$('.comparison-panel').open=true;feature.refreshComparisonOrigin();return true;
+    feature.compareDirty=true;feature.compareError='';dom.$('.comparison-panel').open=true;dom.$('#compare-editor').open=true;feature.refreshComparisonOrigin();return true;
   }
 
   function showComparisonOriginal(plan){
@@ -339,7 +415,7 @@ export function createCompare(modules) {
     dom.$('#compare-kind').value=kind;feature.compareSignature='';renderEquipmentComparison();
     const index=feature.compareItems.findIndex(i=>i.owned&&i.key===reference.entry&&(!reference.location||i.location===reference.location));
     if(index<0){feature.compareError='已知可用装备记录已变化，请核对新快照后重新选择。';feature.refreshComparisonOrigin();return;}
-    dom.$('#compare-a').value=String(index);dom.$('#compare-a').dataset.edited='true';fillCompareChoice('a');feature.compareSavedPlan=null;feature.compareFixed=false;feature.compareDirty=true;feature.compareError='';dom.$('.comparison-panel').open=true;feature.refreshComparisonOrigin();dom.$('#compare-level-a').focus();dom.$('.comparison-panel').scrollIntoView({block:'start'});
+    dom.$('#compare-a').value=String(index);dom.$('#compare-a').dataset.edited='true';fillCompareChoice('a');feature.compareSavedPlan=null;feature.compareFixed=false;feature.compareDirty=true;feature.compareError='';dom.$('.comparison-panel').open=true;dom.$('#compare-editor').open=true;feature.refreshComparisonOrigin();dom.$('#compare-level-a').focus();dom.$('.comparison-panel').scrollIntoView({block:'start'});
   }
 
   async function compareInventoryItem(item,reference={items:store.state?.data?.items,stamp:modules.rules.calculationStamp()}){
@@ -357,7 +433,7 @@ export function createCompare(modules) {
     if(disclosed){const index=feature.compareItems.length;feature.compareItems.push({...item,owned:false,reference:true,token:'disclosed:'+item.instance_key});const option=env.document.createElement('option');option.value=String(index);option.textContent=`固定装备参考 · 本次主动揭示 · ${item.location} · ${item.name}`;dom.$('#compare-a').append(option);dom.$('#compare-a').value=String(index);}else dom.$('#compare-a').value=String(ownedIndex);
     dom.$('#compare-a').dataset.edited='true';fillCompareChoice('a');
     feature.compareSavedPlan=null;feature.compareFixed=false;feature.compareSessionUnsaved=true;feature.compareDirty=true;feature.compareError='';updateComparisonSavedNote();
-    dom.$('.comparison-panel').open=true;feature.refreshComparisonOrigin();dom.$('#compare-level-a').focus();dom.$('.comparison-panel').scrollIntoView({block:'start'});return true;
+    dom.$('.comparison-panel').open=true;dom.$('#compare-editor').open=true;feature.refreshComparisonOrigin();dom.$('#compare-level-a').focus();dom.$('.comparison-panel').scrollIntoView({block:'start'});return true;
   }
 
   function readComparisonArgs(){
@@ -456,7 +532,7 @@ export function createCompare(modules) {
       showComparisonOriginal(feature.compareRepairOriginal);feature.compareError=feature.compareRepairOriginal?'原方案与输入草稿已找回；请替换不可用装备并重新比较，修正后仅另存副本。':'';
       feature.compareSessionUnsaved=true;feature.compareDirty=true;feature.compareFixed=!!saved&&!!c.fixed;feature.compareStamp=c.stamp||null;
       feature.compareBudgetOrigin=c.budget_origin||'找回的手填预算';feature.compareBudgetStamp=c.budget_stamp||null;feature.compareResultArgs=null;feature.compareSavedPlan=saved;
-      updateComparisonSavedNote();dom.$('#compare-result').replaceChildren();dom.$('#compare-copy-text').textContent='';dom.$('.comparison-panel').open=true;
+      updateComparisonSavedNote();dom.$('#compare-result').replaceChildren();dom.$('#compare-copy-text').textContent='';dom.$('.comparison-panel').open=true;dom.$('#compare-editor').open=true;
       for(const side of ['a','b']){dom.$('#compare-'+side).dataset.edited='true';refreshCompareChoiceOrigin(side);}
       feature.refreshComparisonOrigin();
     };
@@ -504,7 +580,9 @@ export function createCompare(modules) {
         for(const el of controls)el.disabled=true;
         const response=await env.fetch('/api/compare?'+new env.URLSearchParams(args)),result=await response.json();
         if(!response.ok)throw new Error(result.error);if(seq!==feature.compareRequest)return;
-        feature.compareResultReferences=references;feature.renderComparisonResult(result,references);feature.compareResultArgs=result.params||canonicalComparisonParams(args);feature.compareResultFields=fields;dom.inlineError(dom.$('#compare-save-error'),'');
+        feature.compareResultReferences=references;feature.compareResultFields=fields;feature.renderComparisonResult(result,references);feature.compareResultArgs=result.params||canonicalComparisonParams(args);
+        const editor=dom.$('#compare-editor');
+        if(editor?.contains(env.document.activeElement)){editor.open=false;dom.$('#compare-result').focus();}dom.inlineError(dom.$('#compare-save-error'),'');
         feature.compareDirty=generation!==feature.compareEditGeneration||signature!==feature.compareSignature || args.strength!==String(dom.$('#compare-strength').value);feature.compareStamp=source;
       }catch(error){if(seq===feature.compareRequest)feature.compareError=error.message;}
       finally{

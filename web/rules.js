@@ -128,6 +128,15 @@ export function createRules(modules) {
     return {hero_level:hero.level,max_hp:hero.ht,hp:hero.hp,depth:store.state.data.depth,strength:modules.character.currentCharacterStrength(),...(Number.isInteger(shield)&&shield>=0&&shield<=10000?{current_shield:shield}:{}),...conditions,...currentDotContext(identity),...feature.currentSkillContext(identity)?.params};
   }
 
+  function parameterSource(origin='示例'){
+    if(/^(手填|手动局势|明确手填)/.test(origin))return ['manual','手填*'];
+    if(/^(未确认|待确认|参考来源未确认|等级未知)/.test(origin))return ['pending','待确认'];
+    if(/示例|独立种子|种子预测/.test(origin))return ['example','示例'];
+    if(/快照|存档|物品已知|已知可用装备|已主动揭示/.test(origin))return ['snapshot','快照'];
+    if(/保存|固定|共享角色/.test(origin))return ['fixed','固定参考'];
+    return ['pending','待确认'];
+  }
+
   function numericalAnswerBasis(detail,result){
     const key=feature.healingPotionIds.has(detail.identity)?'vial':['actors.buffs.poison','actors.buffs.bleeding'].includes(detail.identity)?'power':detail.identity==='items.waterskin'?'dew_volume':feature.bossReferenceIds.has(detail.identity)?'stronger_bosses':null;
     const input=result.inputs.find(field=>field.key===key);if(!input)return '';
@@ -248,9 +257,16 @@ export function createRules(modules) {
       if(options.commitPending&&!detail.fixed){const drafts={};for(const input of result.inputs)if((detail.origins[input.key]||'').startsWith('手填'))drafts[input.key]=Number(input.value);feature.numericalDrafts.set(currentDraftKey(),drafts);}
       const restoreFocus=focusSelector&&(env.document.activeElement===env.document.body||previousForm.contains(env.document.activeElement));
       const scrollTop=dom.$('#detail-dialog').scrollTop;
-      const inputHTML=inputs=>inputs.map(input=>`<label>${escapeHTML(input.key==='corrosion_public'?'酸蚀计算依据':input.label)}<small data-origin-key="${escapeHTML(input.key)}">${escapeHTML(detail.origins[input.key]||'示例 · 请核对')}</small>${input.key==='corrosion_public'?`<select data-value-key="corrosion_public" aria-describedby="corrosion-precision-help"><option value="1" ${Number(input.value)===1?'selected':''}>游戏显示值（给范围）</option><option value="0" ${Number(input.value)===0?'selected':''}>手填精确假设</option></select><small id="corrosion-precision-help">游戏显示值使用公开精度范围；精确值仅代表你明确填写的假设。</small>`:`<input data-value-key="${escapeHTML(input.key)}" type="text" inputmode="${input.step==='any'?'decimal':'numeric'}" step="${input.step||1}" min="${input.min}" max="${input.max}" value="${input.value}" required>`}</label>`).join('');
-      const basic=combat?result.inputs.filter(input=>['depth','hero_level','stronger_bosses'].includes(input.key)):result.inputs;
-      const advanced=combat?result.inputs.filter(input=>!['depth','hero_level','stronger_bosses'].includes(input.key)):[];
+      const inLibrary=dom.$('#detail-dialog').classList.contains('library-detail');
+      const sourceBadge=input=>{
+        const origin=detail.origins[input.key]||'示例 · 请核对',[kind,label]=parameterSource(origin);
+        return `<span class="source-badge" data-source-key="${escapeHTML(input.key)}" data-source="${kind}" title="${escapeHTML(origin)}">${label}</span>`;
+      };
+      const inputHTML=inputs=>inputs.map(input=>`<label><span class="parameter-label">${escapeHTML(input.key==='corrosion_public'?'酸蚀计算依据':input.label)}${sourceBadge(input)}</span><small class="parameter-origin" data-origin-key="${escapeHTML(input.key)}">${escapeHTML(detail.origins[input.key]||'示例 · 请核对')}</small>${input.key==='corrosion_public'?`<select data-value-key="corrosion_public" aria-describedby="corrosion-precision-help"><option value="1" ${Number(input.value)===1?'selected':''}>游戏显示值（给范围）</option><option value="0" ${Number(input.value)===0?'selected':''}>手填精确假设</option></select><small id="corrosion-precision-help">游戏显示值使用公开精度范围；精确值仅代表你明确填写的假设。</small>`:`<input data-value-key="${escapeHTML(input.key)}" type="text" inputmode="${input.step==='any'?'decimal':'numeric'}" step="${input.step||1}" min="${input.min}" max="${input.max}" value="${input.value}" required>`}</label>`).join('');
+      const basicKeys=['depth','hero_level','stronger_bosses'];
+      if(inLibrary)basicKeys.push('loot_count','wealth_bonus');
+      const basic=combat?result.inputs.filter(input=>basicKeys.includes(input.key)):result.inputs;
+      const advanced=combat?result.inputs.filter(input=>!basicKeys.includes(input.key)):[];
       const formHTML=result.inputs.length?`<form id="value-calculator" class="value-calculator" novalidate><div class="form-grid">${inputHTML(basic)}</div>${advanced.length?`<details class="numeric-advanced"${advancedOpen?' open':''}><summary>掉落与其他条件（${advanced.length}项，可调整）</summary><div class="form-grid">${inputHTML(advanced)}</div></details>`:''}<div class="backup-actions"><button class="primary" id="values-recalculate" type="submit">重新计算</button><button class="secondary" id="values-use-latest" type="button">带入最新角色状态</button>${result.inputs.some(input=>input.key==='strength')?'<button class="secondary" id="values-use-character" type="button">带入共享角色条件的总力量</button>':''}${detail.importUndo?'<button class="secondary" id="values-undo-import" type="button">撤回本次带入</button>':''}${detail.savedPlan?'<button class="secondary" id="values-reload-saved" type="button">重新读取最新已保存方案 / 放弃会话草稿</button>':''}</div><p id="values-source" role="status"></p>${result.inputs.some(input=>input.key==='strength')?'<details class="numeric-note-details"><summary>力量条件说明</summary><p class="muted">力量优先带入已知角色条件的总力量；未确认时只提供基础参考。支线等效层数及其他战斗效果请另行核对。</p></details>':''}</form>`:'';
       const ordinaryLabels=['基础伤害范围','基础减伤范围','基础速度倍率'];
       const ordinary=combat&&['actors.mobs.rat','actors.mobs.gnoll','actors.mobs.crab'].includes(identity)&&!result.blocks.some(block=>block.title==='特殊攻击与机制')&&ordinaryLabels.every(label=>first.values.some(value=>value.label===label));
@@ -258,14 +274,16 @@ export function createRules(modules) {
       const equipment=equipmentAnswer(detail,first);
       const summaryBlock=detail.foodReference||equipment||(npc||readingNotes.length?null:ordinary?{...first,primary_values:ordinaryLabels.map(label=>first.values.find(value=>value.label===label))}:result.blocks.find(block=>block.primary_values?.length));
       const basisText=equipment?equipment.basis:numericalAnswerBasis(detail,result),basis=basisText?`<p class="numeric-basis">${escapeHTML(basisText)}</p>`:'';
-      const answer=readingNotes.length?`<section id="values-answer" class="numeric-answer mechanism-answer" ${detail.dirty?'hidden':''}>${basis}<ul>${readingNotes.map(note=>`<li>${escapeHTML(note)}</li>`).join('')}</ul>${first.summary_note?`<p class="muted">${escapeHTML(first.summary_note)}</p>`:''}</section>`:summaryBlock?`<section id="values-answer" class="numeric-answer${ordinary?' ordinary-combat-answer':''}" ${detail.dirty?'hidden':''}>${basis}<dl>${summaryBlock.primary_values.slice(0,ordinary?3:2).map(value=>`<div><dt>${escapeHTML(ordinary?({'基础伤害范围':'普通攻击','基础减伤范围':'基础减伤','基础速度倍率':'移动速度'}[value.label]||value.label):value.label)}</dt><dd>${escapeHTML(feature.displayNumber(value.value))} <small>${escapeHTML(value.unit||'')}</small></dd>${value.condition?`<p class="numeric-condition">${escapeHTML(value.condition)}</p>`:''}</div>`).join('')}</dl>${(summaryBlock.summary_note??summaryBlock.note)?`<p class="muted">${escapeHTML(summaryBlock.summary_note??summaryBlock.note)}</p>`:''}</section>`:'';
-      if(intro&&(summaryBlock||readingNotes.length))intro.hidden=true;
+      const answer=readingNotes.length?`<section id="values-answer" class="numeric-answer mechanism-answer" ${detail.dirty?'hidden':''}>${basis}<ul>${readingNotes.map(note=>`<li>${escapeHTML(note)}</li>`).join('')}</ul>${first.summary_note?`<p class="muted">${escapeHTML(first.summary_note)}</p>`:''}</section>`:summaryBlock?`<section id="values-answer" class="numeric-answer${ordinary?' ordinary-combat-answer':''}" ${detail.dirty?'hidden':''}>${basis}<dl>${summaryBlock.primary_values.slice(0,3).map(value=>`<div><dt>${escapeHTML(ordinary?({'基础伤害范围':'普通攻击','基础减伤范围':'基础减伤','基础速度倍率':'移动速度'}[value.label]||value.label):value.label)}</dt><dd>${escapeHTML(feature.displayNumber(value.value))} <small>${escapeHTML(value.unit||'')}</small></dd>${value.condition?`<p class="numeric-condition">${escapeHTML(value.condition)}</p>`:''}</div>`).join('')}</dl>${(summaryBlock.summary_note??summaryBlock.note)?`<p class="muted">${escapeHTML(summaryBlock.summary_note??summaryBlock.note)}</p>`:''}</section>`:'';
+      if(intro&&(summaryBlock||readingNotes.length))intro.hidden=!inLibrary||!intro.textContent;
       const compactFirst=!!equipment||summaryBlock===first||ordinary||readingNotes.length||detail.foodReference;
       const leading=lead?(compactFirst?'':feature.exampleHTML({...first,omit_heading:first.title==='效果数值',...(combat?{compact_conditions:true}:{})})):'';
-      const detailBlocks=(detail.foodReference?feature.exampleHTML(detail.foodReference):'')+(compactFirst?result.blocks:result.blocks.slice(lead?1:0)).map(feature.exampleHTML).join('');
+      const blocks=compactFirst?result.blocks:result.blocks.slice(lead?1:0);
+      const ordered=inLibrary&&ordinary?[...blocks.filter(b=>b.title?.includes('掉落')),...blocks.filter(b=>!b.title?.includes('掉落'))]:blocks;
+      const detailBlocks=(detail.foodReference?feature.exampleHTML(detail.foodReference):'')+ordered.map(feature.exampleHTML).join('');
       // Keep the complete original tables and the editor in the DOM; only their reading order changes.
-      const editor=formHTML?`<details class="numeric-editor"${detail.dirty||focusSelector?' open':''}><summary>调整计算条件${result.inputs.length?`（${result.inputs.length}项）`:''}</summary>${formHTML}</details>`:'';
-      const full=detailBlocks?`<details class="numeric-note-details numeric-full"><summary>${npc?'完整原始数值与条件':result.alchemy_recipes?.length?'完整数值与炼金明细':'完整数值与条件'}</summary>${detailBlocks}</details>`:'';
+      const editor=formHTML?`<details class="numeric-editor"${inLibrary||detail.dirty||focusSelector?' open':''}><summary>调整计算条件${result.inputs.length?`（${result.inputs.length}项）`:''}</summary>${formHTML}</details>`:'';
+      const full=detailBlocks?`<details class="numeric-note-details numeric-full"${inLibrary?' open':''}><summary>${npc?'完整原始数值与条件':result.alchemy_recipes?.length?'完整数值与炼金明细':combat?'完整数值与掉落':'完整数值与条件'}</summary>${detailBlocks}</details>`:'';
       const seedSource=detail.seedReference?`<details class="numeric-note-details"><summary>来源与取得条件</summary><p>${escapeHTML(detail.seedReference)}</p><p>${escapeHTML(detail.seedConditions||'')}</p><p>${escapeHTML(detail.skillConditions||'')}</p></details>`:'';
       const content=npc?`${editor}${seedSource}${full}`:`${answer}${leading}${editor}${seedSource}${full}`;
       container.innerHTML=`${result.inputs.length||detail.foodReference?'<p id="values-freshness" role="status"></p>':''}${content}${result.no_fixed_values?(result.non_numeric?'':'<p class="rule-warning">此条目的具体数值尚在核对，目前不提供未经确认的结果。</p>'):''}${provenanceHTML(result)}`;
@@ -337,6 +355,14 @@ export function createRules(modules) {
   function refreshNumericalOrigin(){
     const d=feature.numericalDetail,freshness=dom.$('#values-freshness'),source=dom.$('#values-source');
     if(!d || !freshness)return;
+    for(const input of d.inputs||[]){
+      const badge=dom.$(`[data-source-key="${input.key}"]`);
+      if(!badge)continue;
+      const origin=d.origins[input.key]||'示例 · 请核对',[kind,label]=parameterSource(origin);
+      if(badge.title!==origin||badge.dataset.source!==kind){
+        badge.dataset.source=kind;badge.title=origin;badge.textContent=label;
+      }
+    }
     const answer=dom.$('#values-answer');if(answer)answer.hidden=!!d.dirty;
     const now=feature.calculationStamp(),stamp=d.dirty&&d.calculated?d.calculated.source:d.source;
     const snapshotUsed=!!d.foodReference||d.inputs?.some(i=>/^(快照|手动局势)/.test(d.origins[i.key]||'')||['物品已知等级','物品已知阶数','已主动揭示的存档等级','存档物品阶数 · 主动揭示模式'].includes(d.origins[i.key]));
@@ -372,12 +398,13 @@ export function createRules(modules) {
   }
 
   function initRules() {
-    dom.$('#detail-dialog').addEventListener('close',feature.cancelNumericalDetail);
+    const dialog=dom.$('#detail-dialog');
+    dialog.addEventListener('close',()=>{if(!dialog.open)feature.cancelNumericalDetail();});
   }
 
   return Object.assign(feature, {
     setNumericalRaw, associateNumericalPlan, rememberFixedNumericalDraft, currentSkillContext,
-    cancelNumericalDetail, exampleHTML, displayNumber, visibleCalculationContext, equipmentAnswer,
+    cancelNumericalDetail, exampleHTML, displayNumber, parameterSource, visibleCalculationContext, equipmentAnswer,
     validNumericalInputs, loadNumericalDetail, calculationStamp, refreshNumericalOrigin, sourceURL,
     initRules,
   });

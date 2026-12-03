@@ -1883,8 +1883,16 @@ function verifyLayeredStyles() {
     assert(rules.some(rule => rule.owners[0] === '@layer ' + layer));
   }
   const tokens = rules.find(rule => rule.selectors.includes(':root')).body;
-  for (const [key, color] of Object.entries({bg:'#f9f8f4',gold:'#885b24',green:'#526b58',danger:'#a04332'})) {
-    assert(tokens.includes('--'+key+': '+color));
+  for (const [alias, key, color] of [
+    ['bg','dh-bg-canvas','#101315'], ['gold','dh-lantern','#E8B25C'],
+    ['green','dh-heal','#54C78A'], ['danger','dh-danger','#F06A62'],
+  ]) {
+    assert(tokens.includes('--'+key+': '+color+';'));
+    assert(tokens.includes('--'+alias+': var(--'+key+');'));
+  }
+  const light = rules.find(rule => rule.selectors.includes('[data-theme="light"]')).body;
+  for (const [key, color] of Object.entries({'bg-canvas':'#F3EFE6','bg-surface':'#FAF8F2','bg-well':'#181D20',lantern:'#9A6318'})) {
+    assert(light.includes('--dh-'+key+': '+color+';'));
   }
   assert(rules.some(rule => rule.selectors.includes('[hidden]') && /display:\s*none\s*!important/.test(rule.body)));
   assert(rules.some(rule => rule.selectors.includes('button:focus-visible') && /outline:\s*2px solid/.test(rule.body)));

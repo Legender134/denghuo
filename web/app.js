@@ -63,13 +63,27 @@ export function createApp(modules) {
   async function action(work,target=null){try{await work();if(target)dom.inlineError(target,'');await feature.poll();}catch(error){if(target)dom.inlineError(target,error.message);else dom.toast(error.message,true);}}
 
   function navigate(next,historyMode='push'){
-    if(!feature.names[next])next='overview';
+    if(!Object.hasOwn(feature.names,next))next='overview';
     const changed=store.view!==next;
 
+    if(changed&&store.view==='library'){
+      const dialog=dom.$('#detail-dialog');
+      if(dialog?.open&&dialog.classList.contains('library-detail'))dialog.close();
+    }
     if(changed)feature.viewPositions.set(store.view,env.window.scrollY);
     store.setView(next);
     for(const el of dom.$$('.view'))el.hidden=el.id!==`view-${next}`;
-    for(const el of dom.$$('.nav')){el.classList.toggle('active',el.dataset.view===next);el.setAttribute('aria-current',el.dataset.view===next?'page':'false');}
+    let domain=next, visibleTabs;
+    for(const group of dom.$$('[data-domain-tabs]')){
+      const current=group.querySelector(`[data-view="${next}"]`);
+      group.hidden=!current;
+      if(current){domain=group.dataset.domainTabs;visibleTabs=group;}
+      for(const button of group.querySelectorAll('[data-view]'))markNavigation(button,button===current);
+    }
+    for(const el of dom.$$('.nav'))markNavigation(el,el.dataset.view===domain,domain===next?'page':'location');
+    const status=dom.$('#hud-status');
+    if(status?.open)status.open=false;
+    if(dom.$('#main-nav')?.classList.contains('expanded'))setNavigationExpanded(false);
     dom.$('#page-name').textContent=feature.names[next];
     env.document.title=feature.names[next]+' · 灯火';
     const hash=`#${next}`;
@@ -87,13 +101,24 @@ export function createApp(modules) {
     if(changed||historyMode==='push'){
       const target=dom.$(`#view-${next}`),heading=target.querySelector('h1');
       const narrow=env.window.matchMedia('(max-width:800px)').matches;
-      const start=narrow?target.getBoundingClientRect().top+env.window.scrollY:0;
+      const chrome=(dom.$('.topbar')?.offsetHeight||0)+(visibleTabs?.offsetHeight||0);
+      const start=narrow?Math.max(0,target.getBoundingClientRect().top+env.window.scrollY-chrome):0;
       env.window.scrollTo({top:changed?Math.max(start,feature.viewPositions.get(next)||0):start,behavior:'instant'});
       if(narrow&&heading){heading.tabIndex=-1;heading.focus({preventScroll:true});}
     }
   }
 
-  function setNavigationExpanded(expanded){dom.$('#main-nav').classList.toggle('expanded',expanded);dom.$('#nav-toggle').setAttribute('aria-expanded',String(expanded));dom.$('#nav-toggle').textContent=expanded?'收起 ▴':'页面 ▾';dom.$('#nav-toggle').setAttribute('aria-label',expanded?'收起全部页面':`展开全部${Object.keys(feature.names).length}个页面`);}
+  function markNavigation(button,active,current='page'){
+    button.classList.toggle('active',active);
+    button.setAttribute('aria-current',active?current:'false');
+  }
+
+  function setNavigationExpanded(expanded){
+    dom.$('#main-nav').classList.toggle('expanded',expanded);
+    const button=dom.$('#nav-toggle');
+    button.setAttribute('aria-expanded',String(expanded));
+    button.setAttribute('aria-label',expanded?'收起页面导航':'展开页面导航');
+  }
 
   function restoreNavigation(){
     const next=env.location.hash.slice(1);
@@ -102,20 +127,47 @@ export function createApp(modules) {
   }
 
   function handlePageShortcut(event){
-    const search=(event.ctrlKey&&!event.altKey&&event.key.toLowerCase()==='f')||(event.key==='/'&&!['INPUT','TEXTAREA','SELECT'].includes(env.document.activeElement?.tagName));
-    if(event.key!=='F1'&&!search)return;
+    if(event.defaultPrevented||event.isComposing||event.keyCode===229||event.getModifierState?.('AltGraph'))return;
+    const editing=[event.target,env.document.activeElement].some(node=>node?.isContentEditable||['INPUT','TEXTAREA','SELECT'].includes(node?.tagName));
+    const key=event.key.toLowerCase();
+    const search=(event.ctrlKey&&!event.altKey&&key==='f')||(key==='/'&&!editing&&!event.altKey&&!event.ctrlKey&&!event.metaKey);
+    let page;
+    if(!editing&&event.altKey&&!event.metaKey&&!event.shiftKey){
+      page=event.ctrlKey?(key==='t'?'backups':null):({'1':'overview','2':'scouting','3':'inventory'})[key];
+    }
+    if(event.key!=='F1'&&!search&&!page)return;
     event.preventDefault();
     const dialogs=dom.$$('dialog[open]');
     if(dialogs.some(dialog=>dialog.id!=='detail-dialog'))return;
     dialogs.forEach(dialog=>dialog.close());
-    if(event.key==='F1')feature.navigate('help');
-    else{feature.navigate('library');dom.$('#library-search').focus();dom.$('#library-search').select();}
+    if(search){feature.navigate('library');dom.$('#library-search').focus();dom.$('#library-search').select();}
+    else feature.navigate(page||'help');
+  }
+
+  function initTheme(){
+    const root=env.document.documentElement,button=dom.$('#theme-toggle');
+    const key='denghuo.ui.theme';
+    let theme='dark';
+    try{if(env.window?.localStorage?.getItem(key)==='light')theme='light';}catch{/* Storage can be disabled by the browser. */}
+    function apply(){
+      root?.setAttribute('data-theme',theme);
+      button.setAttribute('aria-pressed',String(theme==='light'));
+      button.title=theme==='dark'?'切换暖石浅色主题':'切换暗石深色主题';
+    }
+    apply();
+    button.addEventListener('click',()=>{
+      theme=theme==='dark'?'light':'dark';
+      apply();
+      try{env.window?.localStorage?.setItem(key,theme);}catch{/* Keep the selection for this session. */}
+    });
   }
 
   function renderStatus(){
     const banner=dom.$('#connection-banner');const isManual=store.state.settings.mode==='manual';
     const waiting=store.state.waiting_for_save;
-    dom.$('#refresh').textContent=isManual?'↻ 更新提示':'↻ 刷新存档';
+    const refresh=dom.$('#refresh');
+    refresh.title=isManual?'更新手动局势提示':'刷新存档';
+    refresh.setAttribute('aria-label',refresh.title);
     const ago=store.state.age_seconds===null?'尚未读取':store.state.age_seconds<60?`${Math.floor(store.state.age_seconds)} 秒前`:store.state.age_seconds<3600?`${Math.floor(store.state.age_seconds/60)} 分钟前`:store.state.age_seconds<86400?`${Math.floor(store.state.age_seconds/3600)} 小时前`:`${Math.floor(store.state.age_seconds/86400)} 天前`;
     const origin=isManual?'手动输入':`槽位 ${store.state.active_slot ?? '—'} · 存档快照`;
     banner.className='connection-banner'+(store.state.error?' error':store.state.stale?'':' fresh');
@@ -125,15 +177,29 @@ export function createApp(modules) {
     if(store.state.configuration_notice)text+=' '+store.state.configuration_notice;
     if(store.state.settings.reveal)text+=' · 剧透模式已开启';
     banner.textContent=text;
+    const freshness=dom.$('#hud-freshness');
+    const status=store.state.error?'error':waiting?'waiting':isManual?'manual':store.state.stale?'stale':'fresh';
+    freshness.dataset.status=status;
+    freshness.textContent={error:'读取受阻',waiting:'等待保存',manual:'手填局势',stale:'旧快照',fresh:'最近保存'}[status];
+    dom.$('#hud-age').textContent=status==='stale'?ago:status==='fresh'?dom.shortTime(store.state.modified):'';
+    const backup=dom.$('#hud-backup'),health=store.state.backup_health;
+    backup.disabled=!api.token||['backing-up','finished'].includes(store.state.exit?.phase);
+    backup.title=health?modules.backups.healthName(health)+' · 立即备份当前磁盘存档':'立即备份当前磁盘存档';
     const overviewSource=dom.$('#overview-source');
+    overviewSource.dataset.status=status;
     overviewSource.textContent=overviewSourceWarning(store.state);overviewSource.hidden=!overviewSource.textContent;
     dom.$('#advice-source').textContent=store.state.error?'快照不可用；请恢复连接后重新核对。':waiting?'等待游戏保存。':`${isManual?'你填写的局势':`最近保存的状态 · ${origin}`} · ${dom.fmtTime(store.state.modified)} · ${ago}。${store.state.stale?'信息已过期，先核对游戏画面。':'行动前核对游戏画面。'}${isManual?'手填信息不会自动跟随游戏。':'不是逐回合实时状态。'}`;
     dom.$('#sidebar-dot').className='dot '+(store.state.error?'error':store.state.stale?'stale':'live');
     dom.$('#connection-short').textContent=store.state.error?'等待可读存档':waiting?'已就绪 · 等待游戏':isManual?'手动局势':store.state.stale?'旧快照 · 等待更新':'正在跟随存档';
     dom.$('#catalog-version').textContent=store.state.catalog_version;dom.$('#library-count').textContent=`${store.state.catalog_count} 条官方资料`;
     const stop=store.state.settings.stop_at;let countdown='';if(stop){const minutes=Math.max(0,Math.ceil((new env.Date(stop).getTime()-env.Date.now())/60000));countdown=`${Math.floor(minutes/60)} 时 ${minutes%60} 分后停止`;}dom.$('#stop-countdown').textContent=countdown;
-    const sig=JSON.stringify(store.state.slots.map(row=>[row.id,row.valid,row.hero_class,row.depth]))+store.state.settings.slot;
-    if(sig!==feature.slotsSignature){feature.slotsSignature=sig;dom.$('#slot').innerHTML='<option value="auto">自动跟随最新存档</option>'+Array.from({length:6},(_,i)=>{const row=store.state.slots.find(row=>row.id===i+1);return `<option value="${i+1}">槽位 ${i+1}${row?.valid?` · 第 ${escapeHTML(row.depth)} 层`:' · 暂无可读角色'}</option>`;}).join('');dom.$('#slot').value=String(store.state.settings.slot);}
+    const sig=JSON.stringify([store.state.slots.map(row=>[row.id,row.valid,row.hero_class,row.depth]),store.state.settings.slot,store.state.active_slot]);
+    if(sig!==feature.slotsSignature){
+      feature.slotsSignature=sig;
+      const auto=store.state.active_slot?`跟随 ${escapeHTML(store.state.active_slot)}`:'自动跟随';
+      dom.$('#slot').innerHTML=`<option value="auto">${auto}</option>`+Array.from({length:6},(_,i)=>{const row=store.state.slots.find(row=>row.id===i+1);return `<option value="${i+1}">槽位 ${i+1}${row?.valid?` · ${escapeHTML(row.depth)}F`:' · 暂无可读角色'}</option>`;}).join('');
+      dom.$('#slot').value=String(store.state.settings.slot);
+    }
   }
 
   function buffReferenceLabel(buff,hero){
@@ -173,8 +239,8 @@ export function createApp(modules) {
       return [nutrition&&`每份参考饱食 ${nutrition.value}${nutrition.unit?' '+nutrition.unit:''}`,cost&&`基础进食耗时 ${cost.value} ${cost.unit||'回合'}`].filter(Boolean).join(' · ')||option.purpose||'查看资料与条件';
     }
     const instant=option.healing_timing==='instant',gradual=option.healing_timing==='gradual';
-    const chosen=extra?[extra]:values.filter(value=>['首次恢复','最终实际恢复','实际新增屏障'].includes(value.label)
-      &&!(instant&&value.label==='最终实际恢复')&&!(value.label==='实际新增屏障'&&Number(value.value)===0));
+    const chosen=extra?[extra]:['首次恢复','最终实际恢复','实际新增屏障']
+      .map(label=>values.find(value=>value.label===label)).filter(value=>value&&!(instant&&value.label==='最终实际恢复')&&!(value.label==='实际新增屏障'&&Number(value.value)===0));
     const healing=option.entry==='items.potions.potionofhealing';
     const selected=chosen.length?chosen:values.slice(0,2),labels={'首次恢复':`${healing?'单瓶':'本次使用'} · ${instant?'即时恢复':'首次恢复'}`,'最终实际恢复':healing||gradual?'逐回合合计':'最终恢复','再次喝药的额外实际恢复':'再喝一瓶 · 额外恢复'};
     let summary=selected.map(value=>`${labels[value.label]||value.label} ${value.value}${value.unit?' '+value.unit:''}`).join(' · ');
@@ -227,8 +293,32 @@ export function createApp(modules) {
     }
     const priorSecondary=target.querySelector('.overview-secondary'),secondaryOpen=sameOwner&&priorSecondary?.open,secondaryFocus=sameOwner&&priorSecondary?.querySelector('summary')===env.document.activeElement;
     const routine=new Set(['class','unknown','strength_potion','upgrade_scroll']),primary=[],secondary=[];
-    const row=t=>`<article class="advice ${escapeHTML(t.severity)}" data-tip-id="${escapeHTML(t.id)}"${t.severity==='critical'?' role="alert"':''}><details><summary><span class="advice-head">${t.severity==='critical'?'<span class="severity">优先处理</span>':''}<strong>${escapeHTML(t.title)}</strong></span><span class="overview-lead">${escapeHTML(overviewAdviceLead(t.body))}</span></summary><div class="overview-advice-detail"><p>${escapeHTML(t.body)}</p><p class="overview-tip-basis">${escapeHTML(t.basis)}</p></div></details></article>`;
-    for(const tip of tips)(routine.has(tip.id)&&tip.severity==='info'?secondary:primary).push(row(tip));
+    for(const tip of tips){
+      const routineTip=routine.has(tip.id)&&tip.severity==='info';
+      const slotTip=/^(strength|curse)_(.+)$/.exec(tip.id);
+      const item=slotTip&&store.state?.data?.items?.find(row=>row.location===slotTip[2]);
+      const image=item?modules.references.referenceImageHTML(publicReferenceId(item),item.name):'';
+      const strength=store.state?.data?.character_scene?.strength;
+      let label={critical:'优先处理',warning:'行动提醒',info:'准备'}[tip.severity]||'提示';
+      if(tip.id==='boss_next')label='首领预警';
+      if(slotTip?.[1]==='curse')label='已知诅咒';
+      if(item&&slotTip[1]==='strength'){
+        const gap=strength?.usable&&item.level_known&&Number.isFinite(item.strength_requirement)
+          ?item.strength_requirement-strength.effective:0;
+        label=gap>0?`力量缺口 · 差 ${gap} 点`:'力量核对';
+      }
+      const title=item&&slotTip[1]==='strength'?tip.title+' · '+item.name:tip.title;
+      const hero=store.state?.data?.hero;
+      const health=hero&&['low_hp','critical_hp'].includes(tip.id)?`生命 ${hero.hp} / ${hero.ht} · `:'';
+      const row=`<article class="advice ${escapeHTML(tip.severity)}" data-tip-id="${escapeHTML(tip.id)}"${tip.severity==='critical'?' role="alert"':''}>
+        <details><summary>${image}<span class="advice-head"><span class="severity">${label}</span><strong>${escapeHTML(title)}</strong></span>
+          <span class="overview-lead">${escapeHTML(health+overviewAdviceLead(tip.body))}</span></summary>
+          <div class="overview-advice-detail"><p>${escapeHTML(tip.body)}</p><p class="overview-tip-basis">${escapeHTML(tip.basis)}</p></div>
+        </details></article>`;
+      (routineTip?secondary:primary).push(row);
+    }
+    const count=dom.$('#advice-count');
+    if(count)count.textContent=primary.length+' 项';
     const preparation=[...new Set(tips.filter(t=>routine.has(t.id)&&t.severity==='info').map(t=>t.id==='class'?'职业准备':t.id==='unknown'?'鉴定与未知':'装备准备'))].join(' · ');
     target.innerHTML=(primary.length?primary.join(''):'<p class="overview-empty">当前没有额外行动提示。</p>')+(secondary.length?`<details class="overview-secondary"><summary>${escapeHTML(preparation)}</summary>${secondary.join('')}</details>`:'');
     const nextSecondary=target.querySelector('.overview-secondary');if(nextSecondary){nextSecondary.open=!!secondaryOpen;if(secondaryFocus)nextSecondary.querySelector('summary').focus({preventScroll:true});}
@@ -257,22 +347,87 @@ export function createApp(modules) {
     target._lampItemOwner=owner;target._lampItems=items;
   }
 
+  function renderHero(data){
+    const hud=dom.$('#hud-hero'),compact=dom.$('#hud-compact-profile');
+    const mobileHero=dom.$('#hud-mobile-hero');
+    hud.hidden=compact.hidden=mobileHero.hidden=!data;
+    if(!data){
+      mobileHero.textContent=compact.textContent='';
+      for(const id of ['hud-identity','hud-floor','hud-hp','hud-strength','hud-gold','hud-energy'])dom.$('#'+id).textContent='';
+      dom.$('#hud-hp-bar').value=0;
+      return;
+    }
+    const hero=data.hero,manual=store.state.settings.mode==='manual';
+    const effective=data.character_scene?.strength;
+    const strength=effective?.usable&&Number.isFinite(effective.effective)?effective.effective:null;
+    const strengthLabel=strength==null?'基础力量':'有效力量';
+    const points=strength??hero.strength??'—';
+    const gold=manual?'—':data.gold?.toLocaleString('zh-CN')??'未确认';
+    const energy=manual?'—':data.energy??'未确认';
+    const identity=`${hero.class} Lv.${hero.level}`,floor=`第 ${data.depth} 层`,hp=`${hero.hp} / ${hero.ht}`;
+    const percent=hero.ht>0?Math.max(0,Math.min(100,100*hero.hp/hero.ht)):0;
+    for(const id of ['health-bar','hud-hp-bar']){
+      const bar=dom.$('#'+id);
+      bar.value=percent;
+      bar.classList.toggle('low',percent<50);
+    }
+    mobileHero.textContent=hero.class+' '+data.depth+'F';
+    dom.$('#hud-identity').textContent=identity;
+    dom.$('#hud-floor').textContent=`${data.depth}F ${data.region}`;
+    dom.$('#hud-hp').textContent=hp;
+    dom.$('#hud-strength').textContent=(strength==null?'基础 ':'力量 ')+points;
+    dom.$('#hud-strength').title=strengthLabel;
+    dom.$('#hud-gold').textContent='金 '+gold;
+    dom.$('#hud-energy').textContent='能量 '+energy;
+    compact.textContent=`${identity} · ${data.region} ${floor} · 生命 ${hp} · ${strengthLabel} ${points} · 金币 ${gold} · 炼金能量 ${energy}`;
+    dom.$('#overview-character-brief').textContent=identity;
+    dom.$('#hero-icon').textContent=feature.icons[hero.class_id]||'✦';
+    dom.$('#hero-title').textContent=identity;
+    dom.$('#hero-subtitle').textContent=[data.region+' '+floor,manual?'手填局势':'槽位 '+store.state.active_slot,data.version?'版本码 '+data.version:''].filter(Boolean).join(' · ');
+    dom.$('#health').textContent=hp;
+    const badge=dom.$('#health-percent');
+    badge.textContent=Math.round(percent)+'% HP';
+    badge.classList.toggle('low',percent<50);
+    dom.$('#depth').textContent=floor;
+    dom.$('#region').textContent=data.region;
+    dom.$('#strength-label').textContent=strengthLabel;
+    dom.$('#strength').textContent=points;
+    dom.$('#hunger').textContent=hero.hunger_label;
+    dom.$('#hero-gold').textContent=gold;
+    dom.$('#hero-energy').textContent=energy;
+    dom.$('#resources').textContent=manual?'金币与炼金能量未填写':`金币 ${gold} · 炼金能量 ${energy}`;
+  }
+
+  function equipmentButton(item){
+    const image=modules.references.referenceImageHTML(publicReferenceId(item),item.name);
+    const level=item.level_known&&Number.isInteger(item.level)?`<b class="socket-level">${item.level>=0?'+':''}${item.level}</b>`:'';
+    const state=item.cursed===true?' cursed':item.known===false?' unknown':'';
+    return `<button type="button" class="equipment-row${state}"><span class="equipment-art">${image}${level}</span>
+      <span class="equipment-copy"><strong class="reference-name">${escapeHTML(item.name)}</strong>${itemNoteLabel(item)}
+      <small>${escapeHTML(item.details.join(' · '))||(item.known?'查看物品说明':'未鉴定')}</small></span>
+      <span class="item-place">${escapeHTML(item.location)}</span></button>`;
+  }
+
   function render(){
     modules.updates.renderUpdate();
-    feature.renderStatus();const key=JSON.stringify([store.state.revision,store.state.error,store.state.active_slot,store.state.settings.mode,store.state.waiting_for_save]);if(key===feature.lastRender)return;feature.lastRender=key;
-    const data=store.state.data;dom.$('#empty-state').hidden=!!data;dom.$('#adventure').hidden=!data;
+    feature.renderStatus();const key=JSON.stringify([feature.snapshotViewOwner(),store.state.revision,store.state.modified,store.state.error,store.state.waiting_for_save]);if(key===feature.lastRender)return;feature.lastRender=key;
+    const data=store.state.error?null:store.state.data;dom.$('#empty-state').hidden=!!data;dom.$('#adventure').hidden=!data;
     dom.$('#empty-title').textContent=store.state.error?'暂时读不到冒险状态':'等待游戏保存';
     dom.$('#empty-description').textContent=store.state.error || '保存一局后显示相关提示，也可先查图鉴。';
     dom.$('#empty-options').open=!!store.state.error;
+    renderHero(data);
     if(!data){feature.renderInventory();return;}
-    const hero=data.hero;dom.$('#overview-character-brief').textContent=`${hero.class} · 等级 ${hero.level}`;dom.$('#hero-icon').textContent=feature.icons[hero.class_id] || '✦';dom.$('#hero-title').textContent=`${hero.class} · 等级 ${hero.level}`;dom.$('#hero-subtitle').textContent=`${data.region} / ${store.state.settings.mode==='manual'?'手动局势':`存档槽位 ${store.state.active_slot}`} / ${data.version?`存档版本码 ${data.version}`:'手动数据'}`;
+    const hero=data.hero;
     dom.$('#hero-tags').innerHTML=[...data.buffs.map(b=>`<span class="tag warn">${escapeHTML(buffReferenceLabel(b,hero))}</span>`),...data.challenges.map(c=>`<span class="tag">${escapeHTML(c)}</span>`)].join('');
-    const ratio=Math.max(0,Math.min(1,hero.hp/hero.ht));dom.$('#health').textContent=`${hero.hp} / ${hero.ht}`;dom.$('#health-percent').textContent=`${Math.round(ratio*100)}%`;dom.$('#health-bar').style.width=`${ratio*100}%`;dom.$('#health-bar').classList.toggle('low',ratio<.5);dom.$('#depth').textContent=`第 ${data.depth} 层`;dom.$('#region').textContent=data.region;dom.$('#strength').textContent=hero.strength;dom.$('#hunger').textContent=hero.hunger_label;dom.$('#resources').textContent=store.state.settings.mode==='manual'?'金币与炼金能量未填写':`金币 ${data.gold} · 炼金能量 ${data.energy ?? '未确认'}`;
     const urgentTips=data.tips.filter(tip=>tip.severity==='critical');dom.$('#overview-urgent').hidden=!urgentTips.length;dom.$('#overview-urgent-summary').textContent=urgentTips.map(tip=>tip.title).join('；');
     renderAdvice(data.tips);
     const equippedReference=itemSnapshotReference(),equipped=data.items.filter(item=>!['背包','收纳袋'].includes(item.location));
     dom.$('#overview-equipment-count').textContent=store.state.settings.mode==='manual'&&!equipped.length?'未填写':`${equipped.length} 件`;dom.$('#overview-map-brief').textContent=data.map?`第 ${data.depth} 层`:'暂无地图';
-    renderItemButtons(dom.$('#equipped'),equipped,equipped.length?equipped.map(item=>`<button class="equipment-row">${modules.references.referenceImageHTML(publicReferenceId(item),item.name)}<span><strong class="reference-name">${escapeHTML(item.name)}</strong>${itemNoteLabel(item)}<small>${escapeHTML(item.details.join(' · ')) || '查看物品说明'}</small></span><span class="item-place">${escapeHTML(item.location)}</span></button>`).join(''):`<p class="muted">${store.state.settings.mode==='manual'?'手动模式未填写装备；请在游戏中核对。':'快照中暂无装备记录；新的游戏保存到达后会自动更新。'}</p>`,equippedReference);
+    renderItemButtons(dom.$('#equipped'),equipped,equipped.length?equipped.map(equipmentButton).join(''):`<p class="muted">${store.state.settings.mode==='manual'?'手动模式未填写装备；请在游戏中核对。':'快照中暂无装备记录；新的游戏保存到达后会自动更新。'}</p>`,equippedReference);
+    const unknown=data.items.filter(item=>item.available&&item.known===false);
+    dom.$('#unknown-resources').hidden=!unknown.length;
+    dom.$('#unknown-count').textContent=unknown.length+' 件';
+    renderItemButtons(dom.$('#unknown-items'),unknown,unknown.map(equipmentButton).join(''),equippedReference);
     dom.$('#history').innerHTML=store.state.history.length?store.state.history.slice(0,5).map(row=>`<div class="history-row">${escapeHTML(row.text)}<time>${escapeHTML(dom.fmtTime(row.time))}</time></div>`).join(''):store.state.settings.mode==='manual'?'<p class="muted">手动局势不会自动跟随游戏；恢复自动读取后，会在这里记录保存时的血量和楼层变化。</p>':'<p class="muted">新的存档快照到达后，会在这里记录血量和楼层变化。</p>';
     feature.renderMap(data.map);feature.renderInventory();
   }
@@ -288,15 +443,79 @@ export function createApp(modules) {
     summary.textContent=`${hero===null?'英雄位置不可用':`英雄位置 ${coordinate(hero)}`}。已探索 ${count} 格。${nearby.length?'坐标附近：'+nearby.join('；'):'坐标附近没有已公开的水地、楼梯或陷阱记录'}。${map.caption||'最近保存的快照，非实时地图'}。`;
   }
 
+  const mapTextures=new Map();
+  const mapThemes=['sewers','prison','caves','city','halls'];
+  // Official flat tile indices used by the shipped atlases (companion/map_art.py).
+  const flatFrames=[24,0,2,19,48,56,57,16,17,3,58,20,49,65,4,66,48,0,0,0,1,61,60,0,18,72,73,50,64,null,67,59,0,74,75,76,76,22,58,32];
+
+  function mapTexture(file){
+    if(!env.Image)return null;
+    if(!mapTextures.has(file)){
+      const image=new env.Image();
+      mapTextures.set(file,image);
+      image.onload=()=>{
+        const current=store.state?.data?.map;
+        if(current&&!store.state.error)feature.renderMap(current);
+      };
+      image.src='/map-atlas/'+file;
+    }
+    const image=mapTextures.get(file);
+    return image.complete&&image.naturalWidth?image:null;
+  }
+
   function renderMap(map){
     renderMapText(map);
-    const canvas=dom.$('#map');canvas.hidden=!map;dom.$('#map-empty').hidden=!!map;dom.$('#map-caption').textContent=map?.caption || store.state.warning || '手动模式不提供地图。';if(!map)return;
-    const ctx=canvas.getContext('2d');const width=460,height=320;ctx.fillStyle='#121914';ctx.fillRect(0,0,width,height);
-    const visible=map.tiles.map((t,i)=>t>=0?i:-1).filter(i=>i>=0);if(map.hero!==null)visible.push(map.hero);if(!visible.length)return;
-    const xs=visible.map(i=>i%map.width),ys=visible.map(i=>Math.floor(i/map.width));const minX=Math.max(0,Math.min(...xs)-2),maxX=Math.min(map.width-1,Math.max(...xs)+2),minY=Math.max(0,Math.min(...ys)-2),maxY=Math.min(map.height-1,Math.max(...ys)+2);const size=Math.max(2,Math.min(14,Math.floor(Math.min((width-30)/(maxX-minX+1),(height-30)/(maxY-minY+1)))));const ox=Math.floor((width-(maxX-minX+1)*size)/2),oy=Math.floor((height-(maxY-minY+1)*size)/2);
-    const colors={0:'#080e0b',1:'#344133',2:'#42563a',3:'#51635a',4:'#687463',5:'#a2875d',6:'#645d42',7:'#8bb39d',8:'#d5bd82',9:'#78664d',10:'#a87e50',11:'#7c8168',12:'#687463',13:'#74604a',14:'#344133',15:'#527944',16:'#687463',17:'#344133',18:'#b57464',19:'#6f6152',20:'#344133',21:'#a87e50',22:'#d5bd82',23:'#74604a',24:'#698c88',25:'#74604a',26:'#74604a',27:'#74604a',28:'#74604a',29:'#426874',30:'#527944',31:'#a87e50',32:'#344133',33:'#74604a',34:'#74604a',35:'#74604a',36:'#74604a',37:'#8bb39d',38:'#a87e50',39:'#74604a'};
-    for(let y=minY;y<=maxY;y++)for(let x=minX;x<=maxX;x++){const tile=map.tiles[y*map.width+x];if(tile<0)continue;ctx.fillStyle=colors[tile] || '#845c9e';ctx.fillRect(ox+(x-minX)*size,oy+(y-minY)*size,size-1,size-1);}
-    if(map.hero!==null){const x=ox+(map.hero%map.width-minX)*size,y=oy+(Math.floor(map.hero/map.width)-minY)*size;ctx.fillStyle='#f4d69c';ctx.fillRect(x,y,size-1,size-1);ctx.strokeStyle='#fff0c9';ctx.lineWidth=1;ctx.strokeRect(x-2,y-2,size+3,size+3);}
+    const canvas=dom.$('#map');
+    canvas.hidden=!map;
+    dom.$('#map-empty').hidden=!!map;
+    dom.$('#map-caption').textContent=map?.caption||store.state?.warning||'当前没有已探索地图。';
+    if(!map)return;
+    const ctx=canvas.getContext('2d'),width=canvas.width,height=canvas.height;
+    ctx.clearRect(0,0,width,height);
+    ctx.imageSmoothingEnabled=false;
+    const hero=Number.isInteger(map.hero)&&map.hero>=0&&map.hero<map.tiles.length?map.hero:null;
+    const visible=map.tiles.flatMap((tile,i)=>tile>=0?[i]:[]);
+    if(hero!==null)visible.push(hero);
+    if(!visible.length)return;
+    const xs=visible.map(i=>i%map.width),ys=visible.map(i=>Math.floor(i/map.width));
+    const left=Math.min(...xs),top=Math.min(...ys);
+    const columns=Math.max(...xs)-left+1,rows=Math.max(...ys)-top+1;
+    const size=Math.max(1,Math.min(16,Math.floor((width-12)/columns),Math.floor((height-12)/rows)));
+    const ox=Math.floor((width-columns*size)/2)-left*size,oy=Math.floor((height-rows*size)/2)-top*size;
+    const theme=map.theme;
+    const hasAtlas=mapThemes.includes(theme)||theme==='caves_crystal'||theme==='caves_gnoll';
+    const atlas=hasAtlas?mapTexture('tiles_'+theme+'.png'):null;
+    const waterIndex=mapThemes.indexOf(map.water_theme||(theme?.startsWith('caves_')?'caves':theme));
+    const water=waterIndex>=0&&map.tiles.includes(29)?mapTexture('water'+waterIndex+'.png'):null;
+    const css=typeof env.window?.getComputedStyle==='function'?env.window.getComputedStyle(canvas):null;
+    const palette={ground:'#414640',wall:'#83877f',grass:'#577249',water:'#416d70',door:'#a68759',
+      stairs:'#68cdb8',trap:'#e57168',unknown:'#a292bf',hero:'#f3c474'};
+    for(const name of Object.keys(palette))palette[name]=css?.getPropertyValue('--map-'+name).trim()||palette[name];
+    ctx.fillStyle=css?.getPropertyValue('--dh-bg-well').trim()||'#0b0d0f';
+    ctx.fillRect(0,0,width,height);
+    const pigments={2:'grass',4:'wall',5:'door',6:'door',7:'stairs',8:'stairs',10:'door',12:'wall',15:'grass',
+      16:'wall',18:'trap',19:'trap',21:'stairs',22:'stairs',29:'water',30:'grass',37:'stairs',38:'door',39:'water'};
+    for(const tile of [13,23,25,26,27,28,33,34,35,36])pigments[tile]='wall';
+    // The overview receives only visited/mapped terrain. Hidden floors and markers require explicit disclosure elsewhere.
+    map.tiles.forEach((tile,i)=>{
+      if(tile<0)return;
+      const x=ox+(i%map.width)*size,y=oy+Math.floor(i/map.width)*size;
+      const frame=flatFrames[tile];
+      ctx.fillStyle=palette[pigments[tile]||(frame==null?'unknown':'ground')];
+      ctx.fillRect(x,y,size,size);
+      if(tile===29&&water)ctx.drawImage(water,0,0,16,16,x,y,size,size);
+      if(atlas&&frame!=null)ctx.drawImage(atlas,(frame%16)*16,Math.floor(frame/16)*16,16,16,x,y,size,size);
+      if(tile===18||tile===19){
+        ctx.fillStyle=palette.trap;
+        ctx.fillRect(x+Math.floor(size/3),y+Math.floor(size/3),Math.max(1,Math.floor(size/3)),Math.max(1,Math.floor(size/3)));
+      }
+    });
+    if(hero!==null){
+      const x=ox+(hero%map.width)*size,y=oy+Math.floor(hero/map.width)*size;
+      ctx.strokeStyle=ctx.fillStyle=palette.hero;
+      ctx.fillRect(x+1,y+1,Math.max(1,size-2),Math.max(1,size-2));
+      ctx.strokeRect(x-.5,y-.5,size+1,size+1);
+    }
   }
 
   function itemSnapshotReference(){return {items:store.state?.data?.items,inventorySnapshot:store.state?.inventory_snapshot,stamp:modules.rules.calculationStamp()};}
@@ -335,7 +554,7 @@ export function createApp(modules) {
     dom.$('#detail-item-state').textContent=parts.join(' · ');dom.$('#detail-item-state').hidden=!parts.length;
   }
 
-  function showDetail(title,text,category,meta){feature.itemDisclosure=null;{modules.references.detailReferenceSerial++;modules.references.setReferencePortrait('',title);const encounters=dom.$('#detail-encounters');if(encounters){encounters.hidden=true;encounters.replaceChildren();}const status=dom.$('#detail-reference-status');if(status)status.hidden=true;}feature.showDetailContext('');feature.showPlanNote('');modules.rules.cancelNumericalDetail();feature.detailEntry=null;dom.$('#detail-rules').replaceChildren();dom.$('#detail-tools')?.replaceChildren();dom.$('#detail-alchemy')?.replaceChildren();if(dom.$('#detail-alchemy'))dom.$('#detail-alchemy').hidden=true;dom.$('#detail-related')?.replaceChildren();dom.$('#detail-title').textContent=title;dom.$('#detail-item-state').textContent='';dom.$('#detail-item-state').hidden=true;{modules.references.setReferenceIntro(text);dom.$('#detail-intro').hidden=true;}dom.$('#detail-text').textContent=text || '此条目没有独立说明，请参考游戏中的检查界面。';dom.$('#detail-dialog .game-description').open=true;dom.$('#detail-actions').open=false;dom.$('#detail-dialog').classList.toggle('monster-detail',false);dom.$('#detail-dialog').classList.toggle('npc-detail',false);dom.$('#detail-category').textContent=category;dom.$('#detail-meta').textContent=meta;if(!dom.$('#detail-dialog').open)dom.$('#detail-dialog').showModal();dom.$('#detail-dialog').scrollTop=0;}
+  function showDetail(title,text,category,meta){feature.itemDisclosure=null;{modules.references.detailReferenceSerial++;modules.references.setReferencePortrait('',title);const encounters=dom.$('#detail-encounters');if(encounters){encounters.hidden=true;encounters.replaceChildren();}const status=dom.$('#detail-reference-status');if(status)status.hidden=true;}feature.showDetailContext('');feature.showPlanNote('');modules.rules.cancelNumericalDetail();feature.detailEntry=null;dom.$('#detail-rules').replaceChildren();dom.$('#detail-tools')?.replaceChildren();dom.$('#detail-alchemy')?.replaceChildren();if(dom.$('#detail-alchemy'))dom.$('#detail-alchemy').hidden=true;dom.$('#detail-related')?.replaceChildren();dom.$('#detail-title').textContent=title;dom.$('#detail-item-state').textContent='';dom.$('#detail-item-state').hidden=true;{modules.references.setReferenceIntro(text);dom.$('#detail-intro').hidden=true;}dom.$('#detail-text').textContent=text || '此条目没有独立说明，请参考游戏中的检查界面。';dom.$('#detail-dialog .game-description').open=true;dom.$('#detail-actions').open=false;dom.$('#detail-dialog').classList.toggle('monster-detail',false);dom.$('#detail-dialog').classList.toggle('npc-detail',false);dom.$('#detail-category').textContent=category;dom.$('#detail-meta').textContent=meta;modules.references.openReferenceDialog();dom.$('#detail-dialog').scrollTop=0;}
 
   function showRelatedReferences(rows,context={}){const target=dom.$('#detail-related');if(!target)return;target.replaceChildren();for(const row of rows||[]){const button=env.document.createElement('button');button.className='secondary';button.textContent='查看 '+row.name;button.addEventListener('click',()=>feature.showReference({...row,lookup_context:row.lookup_context||{...context,ignore_drafts:true,capture_context:true,conditions:row.conditions}}));target.append(button);}}
 
@@ -369,7 +588,12 @@ export function createApp(modules) {
     }
   }
 
-  function showReference(row,version){if(!dom.$('#detail-dialog').open&&env.document.activeElement?.matches('button.workspace-reference,button.library-card'))feature.detailLibraryReturn={id:env.document.activeElement.dataset.referenceId,key:env.document.activeElement.dataset.referenceKey,view: store.view,container:env.document.activeElement.closest('.workspace-list,.library-grid')?.id};feature.showDetail(row.name,(row.description||'')+(row.hint?'\n\n'+row.hint:''),row.display_hint||row.category,`游戏版本 ${version||store.state?.catalog_version||'以条目为准'}`);{modules.references.setReferencePortrait(row.id,row.name);void modules.references.hydrateReference(row,modules.references.detailReferenceSerial);}modules.workspace.setDetailEntry(row.id);const context=row.lookup_context||{};feature.showDetailContext([context.source_label,Array.isArray(context.conditions)?context.conditions.join('；'):context.conditions].filter(Boolean).join('；'));feature.showRelatedReferences(row.related,context);feature.showItemNote(row.user_note||context.user_note);modules.rules.loadNumericalDetail(row.id,context.params||{},context.level_origin||'manual',{...(modules.workspace.lookupCalculationOptions(context)),ignoreDrafts:context.ignore_drafts===true,capturedContext:context.capture_context===true||Array.isArray(context.stamp)||!!context.source});}
+  function showReference(row,version,trigger=env.document.activeElement){
+    if((store.view==='library'||!dom.$('#detail-dialog').open)&&trigger?.matches('button.workspace-reference,button.library-card')){
+      feature.detailLibraryReturn={id:trigger.dataset.referenceId,key:trigger.dataset.referenceKey,view:store.view,container:trigger.closest('.workspace-list,.library-grid')?.id};
+      if(store.view==='library')modules.references.markLibrarySelection(trigger.dataset.referenceId,trigger.dataset.referenceKey);
+    }
+    feature.showDetail(row.name,(row.description||'')+(row.hint?'\n\n'+row.hint:''),row.display_hint||row.category,`游戏版本 ${version||store.state?.catalog_version||'以条目为准'}`);{modules.references.setReferencePortrait(row.id,row.name);void modules.references.hydrateReference(row,modules.references.detailReferenceSerial);}modules.workspace.setDetailEntry(row.id);const context=row.lookup_context||{};feature.showDetailContext([context.source_label,Array.isArray(context.conditions)?context.conditions.join('；'):context.conditions].filter(Boolean).join('；'));feature.showRelatedReferences(row.related,context);feature.showItemNote(row.user_note||context.user_note);modules.rules.loadNumericalDetail(row.id,context.params||{},context.level_origin||'manual',{...(modules.workspace.lookupCalculationOptions(context)),ignoreDrafts:context.ignore_drafts===true,capturedContext:context.capture_context===true||Array.isArray(context.stamp)||!!context.source});}
 
   function libraryHome(){env.clearTimeout(feature.searchTimer);feature.libraryBrowseAll=false;dom.$('#library-search').value='';dom.$('#library-category').value='全部';return searchLibrary();}
 
@@ -377,10 +601,11 @@ export function createApp(modules) {
     const button=env.document.createElement('button');button.type='button';button.className='library-card library-entry';button.dataset.referenceId=row.id;
     const status=row.numeric_status==='legacy'?'<span class="reference-badge">已从当前版本移除</span>':'';
     button.innerHTML=`${modules.references.referenceImageHTML(row.id,row.name)}<span class="library-entry-text"><strong class="reference-name">${escapeHTML(row.name)}</strong>${row.display_hint?`<span class="library-entry-hint">${escapeHTML(row.display_hint)}</span>`:''}${row.match_reason?`<span class="match-reason">${escapeHTML(row.match_reason)}</span>`:''}${status}</span>`;
-    button.addEventListener('click',()=>feature.showReference(row,version));modules.references.bindReferencePreview(button,row);return button;
+    button.addEventListener('click',()=>feature.showReference(row,version,button));modules.references.bindReferencePreview(button,row);return button;
   }
 
   async function searchLibrary(reset=true){
+    modules.references.syncLibraryCategory();
     const seq=++feature.libraryRequest,query=dom.$('#library-search').value,category=dom.$('#library-category').value,home=libraryIsHome();
     dom.$('#library-home').hidden=!home;dom.$('#library-results').hidden=home;dom.$('#library-more').hidden=true;
     dom.$('#library-results-label').setAttribute('role','status');dom.$('#library-home-button').setAttribute('aria-pressed',String(home));dom.$('#library-browse-all').setAttribute('aria-pressed',String(!home&&!query.trim()&&category==='全部'));
@@ -457,6 +682,12 @@ export function createApp(modules) {
   }
 
   function showDisconnected(){
+    renderHero(null);
+    dom.$('#hud-freshness').dataset.status='error';
+    dom.$('#overview-source').dataset.status='error';
+    dom.$('#hud-freshness').textContent='服务未连接';
+    dom.$('#hud-age').textContent='';
+    dom.$('#hud-backup').disabled=true;
     store.setState(null);api.token=null;modules.workspace.webDraftReceipt=null;modules.updates.renderUpdate();modules.backups.syncBackupContext(null);modules.scouting.refreshScoutingContext();modules.backups.renderBackupHealth();feature.lastRender='';feature.slotsSignature='';dom.$('#connection-banner').className='connection-banner error';dom.$('#connection-banner').textContent='助手服务已停止或连接中断。重新打开「灯火」；也可从随行窗口的更多菜单打开完整面板。';dom.$('#connection-short').textContent='服务未连接';dom.$('#overview-source').textContent=overviewSourceWarning(null);dom.$('#overview-source').hidden=false;dom.$('#sidebar-dot').className='dot error';dom.$('#stop-countdown').textContent='';dom.$('#adventure').hidden=true;dom.$('#empty-state').hidden=false;dom.$('#empty-title').textContent='助手连接已中断';dom.$('#empty-description').textContent='连接中断，上一局势已失效。恢复连接后重新读取。';feature.renderInventory();refreshItemDisclosure();modules.rules.refreshNumericalOrigin();{modules.workspace.decisionRequest++;modules.workspace.decisionSignature='';modules.workspace.decisionState=null;dom.$('#decision-options').replaceChildren();} dom.$('#restore-dialog').close();modules.backups.restoreTarget=null;modules.backups.backupState=null;modules.backups.backupViewKeys.clear();dom.$('#backup-history').replaceChildren();dom.$('#backup-retained').replaceChildren();dom.$('#backup-undo').replaceChildren();dom.$('#backup-nodes').textContent='连接中断，请重新启动助手后查看备份。';dom.$('#backup-status').textContent='自动备份状态尚未确认。';modules.workspace.renderWebExitReceipt();
   }
 
@@ -497,16 +728,33 @@ export function createApp(modules) {
   function initNavigation() {
     feature.initialPanelPlan = new env.URLSearchParams(env.location.search||'').get('plan');
     if('scrollRestoration' in env.history)env.history.scrollRestoration='manual';
-    dom.$$('[data-view]').forEach(el=>el.addEventListener('click',()=>{const expanded=dom.$('#main-nav').classList.contains('expanded');if(expanded)setNavigationExpanded(false);feature.navigate(el.dataset.view);if(expanded&&!env.window.matchMedia('(max-width:800px)').matches)dom.$('#nav-toggle').focus();}));
-    dom.$('#nav-toggle').addEventListener('click',()=>setNavigationExpanded(dom.$('#nav-toggle').getAttribute('aria-expanded')!=='true'));
-    env.document.addEventListener('keydown',event=>{if(event.key==='Escape'&&dom.$('#nav-toggle').getAttribute('aria-expanded')==='true'&&(dom.$('#main-nav').contains(event.target)||event.target===dom.$('#nav-toggle'))){event.preventDefault();setNavigationExpanded(false);dom.$('#nav-toggle').focus();}});
-    dom.$$('[data-goto]').forEach(el=>el.addEventListener('click',()=>feature.navigate(el.dataset.goto)));
+    initTheme();
+    dom.$$('[data-view]').forEach(el=>el.addEventListener('click',()=>feature.navigate(el.dataset.view)));
+    const menu=dom.$('#nav-toggle'),status=dom.$('#hud-status');
+    menu.addEventListener('click',()=>{status.open=false;setNavigationExpanded(menu.getAttribute('aria-expanded')!=='true');});
+    env.document.addEventListener('keydown',event=>{
+      if(event.key!=='Escape'||event.isComposing||event.keyCode===229||dom.$$('dialog[open]').length)return;
+      if(menu.getAttribute('aria-expanded')==='true'){
+        event.preventDefault();setNavigationExpanded(false);menu.focus();
+      }else if(status.open){
+        event.preventDefault();status.open=false;status.querySelector('summary').focus();
+      }
+    });
+    env.document.addEventListener('click',event=>{
+      if(status.open&&!status.contains(event.target))status.open=false;
+      if(menu.getAttribute('aria-expanded')==='true'&&!dom.$('#main-nav').contains(event.target)&&!menu.contains(event.target))setNavigationExpanded(false);
+    });
+    dom.$$('[data-goto]').forEach(el=>el.addEventListener('click',()=>{
+      feature.navigate(el.dataset.goto);
+      if(el.id==='hud-search'){dom.$('#library-search').focus();dom.$('#library-search').select();}
+    }));
+    dom.$('#hud-backup').addEventListener('click',()=>dom.$('#capture-backup').click());
     dom.$('.brand').addEventListener('click',event=>{event.preventDefault();feature.navigate('overview');});
     feature.navigationBreakpoint = env.window.matchMedia('(max-width:800px)');
     feature.navigationBreakpoint.addEventListener?.('change',()=>env.requestAnimationFrame(()=>{
       const target=dom.$(`#view-${store.view}`),active=env.document.activeElement;
       if(target?.contains(active)&&['INPUT','TEXTAREA','SELECT'].includes(active.tagName))active.scrollIntoView({block:'nearest'});
-      else if(feature.navigationBreakpoint.matches&&target)env.window.scrollTo({top:target.getBoundingClientRect().top+env.window.scrollY,behavior:'instant'});
+      else if(!feature.navigationBreakpoint.matches)setNavigationExpanded(false);
     }));
     env.window.addEventListener('popstate',restoreNavigation);
     env.window.addEventListener('hashchange',restoreNavigation);
@@ -522,6 +770,13 @@ export function createApp(modules) {
   function initApp() {
     env.document.addEventListener('input',event=>{if(event.target.matches?.('[data-raw-number]'))event.target.setCustomValidity('');});
     initNavigation();
+    // The source sprites are tightly cropped. Select whole-number scales by their actual longest edge.
+    env.document.addEventListener('load',event=>{
+      const image=event.target;
+      if(!image.matches?.('.reference-image img'))return;
+      const edge=Math.max(image.naturalWidth,image.naturalHeight);
+      image.dataset.pixelSize=edge<=12?'tiny':edge<=18?'small':edge<=26?'medium':edge<=38?'large':'wide';
+    },true);
     env.document.addEventListener('click',event=>{
       const button=event.target.closest?.('button');if(!button)return;
       const key=['restore','undo','remove','manage','recovery'].find(key=>button.dataset[key]!==undefined);
@@ -539,6 +794,7 @@ export function createApp(modules) {
     });
     dom.$('#close-detail').addEventListener('click',()=>dom.$('#detail-dialog').close());
     dom.$('#detail-dialog').addEventListener('close',()=>{
+      if(dom.$('#detail-dialog').open)return;
       const saved=feature.detailLibraryReturn;feature.detailLibraryReturn=null;if(!saved)return;
       env.requestAnimationFrame(()=>{if(store.view!==saved.view||env.document.querySelector('dialog[open]'))return;const candidates=Array.from(env.document.getElementById(saved.container)?.querySelectorAll('button[data-reference-id]')||[]),trigger=candidates.find(button=>button.dataset.referenceId===saved.id&&button.dataset.referenceKey===saved.key);(trigger||(store.view==='library'?dom.$('#library-search'):null))?.focus({preventScroll:true});});
     });

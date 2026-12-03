@@ -89,8 +89,17 @@ def resource_insight(option, index):
         first, total = values.get('首次恢复'), values.get('最终实际恢复')
         if first and total:
             compact_summary = f"首次 +{first['value']} · 最多 +{total['value']} HP · 逐回合"
+    healing = {}
+    if identity in ('items.potions.potionofhealing', 'items.waterskin') and not (
+            restriction or missing or empty_resource or option.get('comparison')):
+        first, total = values.get('首次恢复'), values.get('最终实际恢复')
+        if first and total:
+            healing = {'first': first['value'], 'total': total['value'],
+                       'timing': option.get('healing_timing', 'gradual'),
+                       'note': ' · '.join(part for part in summary if part.startswith(('消耗 ', '新增屏障 ')))}
     return {'id': 'resource-' + identity, 'title': option['name'] + ' · 库存 ' + str(option['quantity']),
             'group': '随身资源', 'resource_entry': identity, 'resource_name':option['name'],
+            'quantity': option['quantity'], 'healing': healing,
             'has_result':bool(values) and not (restriction or missing or empty_resource),
             'summary': ' · '.join(summary), 'compact_summary':compact_summary, 'assumption': assumption, 'body': details,
             'severity': 'warning' if restriction else 'info',
@@ -147,9 +156,11 @@ def overview_insights(data, advice, resources):
             effective = strength.get('effective')
             confirmed = equipment.get('level_known') is True and strength.get('usable') is True
             if confirmed and isinstance(requirement, (int, float)) and isinstance(effective, (int, float)) and requirement > effective:
-                row['title'] = equipment['name'] + f' · 力量差 {requirement - effective:g}'
+                row['title'] = equipment['name'] + f' · 力量差 {requirement - effective:g} 点'
                 row['summary'] = '移速与闪避受影响' if place == '护甲' else '命中与攻速受影响'
                 row['priority'] = 1
+                row['upgrade'] = equipment.get('level')
+                row['cursed'] = equipment.get('cursed') is True
             else:
                 row['title'] = (equipment.get('name') or place) + ' · 需求待核对'
                 row['summary'] = '等级或总力量未确认，不能断定超重'
@@ -971,9 +982,13 @@ class NativeManager:
                        '旧快照' if snap.get('stale') else '存档快照')
         selected_slot = snap.get('active_slot') or snap['settings']['slot']
         source_text += f" · 槽位 {selected_slot if selected_slot != 'auto' else '自动'}"
+        save_clock = ''
         if snap.get('modified'):
             from .formatting import plan_updated_text
-            source_text += ' · '+plan_updated_text(snap['modified'])+' 保存'
+            saved_at = plan_updated_text(snap['modified'])
+            source_text += ' · '+saved_at+' 保存'
+            if ' ' in saved_at:
+                save_clock = saved_at.rsplit(' ', 1)[1]
         from .reference import native_artwork
         advice = sorted(data.get('tips', []), key=lambda tip: {'critical': 0, 'warning': 1}.get(tip.get('severity'), 2))
         advice = [{**tip, 'title': risk_titles.get(tip['id'], tip['title']),
@@ -991,7 +1006,29 @@ class NativeManager:
             brief_source += f" · {data.get('depth', '?')} 层"
         source_notice = bool(snap.get('warning') or snap.get('configuration_notice'))
         if source_notice: brief_source += ' · 有提示'
+        game_window = getattr(self, '_game_window_state', None)
+        following = getattr(self.manager.play, 'state', {}).get('enabled')
+        offline = snap.get('stopped') or (following and game_window and not game_window[0])
+        freshness = ('offline' if snap.get('error') or offline else 'waiting' if snap.get('waiting_for_save') or not data
+                     else 'stale' if snap.get('stale') else 'manual' if snap['settings']['mode'] == 'manual' else 'fresh')
+        # Passive hover only uses a public action title. An opted-in item reveal is confined
+        # to the workspace, including any strength estimate that depends on revealed gear.
+        public_tip = next((row for row in insights if not row.get('resource_entry') and
+                           not (data.get('reveal') and row['id'].startswith(('strength_', 'curse_')))), {})
+        # last_success advances on every successful backup check, even for the same save.
+        # Only a verified, slot-specific saved version acknowledges that progress on disk.
+        protected = bool(backup.get('last_save_protected') and backup.get('slot') == selected_slot
+                         and backup.get('state') in ('protected', 'waiting') and not backup.get('pending'))
+        hud = {'slot': '自动' if selected_slot == 'auto' else selected_slot, 'depth': data.get('depth'),
+               'hero': f"{hero.get('class', '')} Lv.{hero.get('level', '?')}" if hero else '',
+               'freshness': freshness, 'saved_at': save_clock, 'tip': public_tip.get('title', ''),
+               'critical': public_tip.get('severity') == 'critical',
+               'backup_state': backup.get('state', 'unknown'), 'protected': protected,
+               'owner': binding_token([snap.get('backup_context'), snap['settings']['save_root'],
+                                       snap['settings']['mode'], selected_slot, snap.get('run_id')]),
+               'backup_stamp': str(backup['saved']) if protected and backup.get('saved') else ''}
         state = {'text': '\n\n'.join(filter(None, texts)), 'source': source_text,
+            'hud': hud,
             'source_brief': brief_source, 'source_badge':badge_source, 'source_warning': bool(snap.get('stale') or snap.get('error') or source_notice),
             'snapshot_notes': snapshot_notes,
             'pinned_reference': pinned_reference_state(self.manager.play, snap, self.session.catalog),

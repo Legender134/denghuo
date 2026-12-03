@@ -13,6 +13,10 @@ export function createScouting(modules) {
     scoutCoordinate: row=>`(${row.x}, ${row.y})`,
   };
 
+  const filters = {all:'全部', door:'隐藏门', trap:'陷阱', heap:'宝箱物品', mob:'生物'};
+  let filter = 'all';
+  const annotations = [];
+
   function scoutTexture(encoded){
     if(!encoded||typeof env.Image!=='function')return null;
     if(!feature.scoutTextures.has(encoded)){const image=new env.Image();feature.scoutTextures.set(encoded,image);image.onload=()=>drawScoutMap();image.src=/^\/map-atlas\/[a-z0-9_]+\.png$/.test(encoded)||encoded.startsWith('data:image/png;base64,')?encoded:'data:image/png;base64,'+encoded;}
@@ -28,13 +32,49 @@ export function createScouting(modules) {
     dom.$('#scout-floor').disabled=feature.scoutBusy||!feature.scoutCatalog;
     dom.$('#scout-reveal').disabled=!feature.scoutCatalog?.supported||!row?.available;
     dom.$('#scout-open').disabled=feature.scoutBusy||dom.$('#scout-reveal').disabled||!dom.$('#scout-reveal').checked;
+    dom.$('#scout-fog').hidden=!!feature.scoutResult;
+    dom.$('#scout-seal').hidden=!feature.scoutResult;
+    dom.$('#scout-open').hidden=!!feature.scoutResult;
+    const rail=dom.$('#scout-floor-rail');
+    if(!feature.scoutCatalog){rail.replaceChildren();dom.$('#scout-floor').replaceChildren();}
+    for(const button of rail.children){
+      button.disabled=feature.scoutBusy||button.dataset.available!=='true';
+      button.setAttribute('aria-pressed',String(button.value===dom.$('#scout-floor').value));
+    }
   }
 
-  function clearScoutingResult(){feature.scoutResult=null;resetScoutMap(true);dom.$('#scout-map-panel').open=false;dom.$('#scout-result').hidden=true;for(const id of ['scout-features','scout-heaps','scout-traps','scout-mobs'])dom.$('#'+id).replaceChildren();dom.$('#scout-map-text').textContent='';}
+  function clearScoutingResult(){
+    if(modules.references.referenceHoverTarget?.closest('#scout-result, #scout-map-dialog'))modules.references.hideReferencePreview();
+    feature.scoutResult=null;
+    filter='all';
+    annotations.length=0;
+    resetScoutMap(true);
+    dom.$('#scout-map-panel').open=false;
+    dom.$('#scout-result').hidden=true;
+    for(const id of ['scout-features','scout-heaps','scout-traps','scout-mobs','scout-filters','scout-title','scout-snapshot','scout-map-text'])dom.$('#'+id).replaceChildren();
+    dom.$('#scout-note').textContent='仅读取保存内容，不改变游戏中的探索或鉴定状态。';
+  }
 
   function renderScoutingCatalog(result){
     feature.scoutCatalog=result;const source=result.source,select=dom.$('#scout-floor');select.replaceChildren();
     for(const floor of result.floors){const option=env.document.createElement('option');option.value=`${floor.depth}:${floor.branch}`;option.textContent=`第 ${floor.depth} 层 · ${floor.branch?`支线 ${floor.branch}`:'主地牢'}${floor.current?' · 当前':''}${floor.available?'':' · 文件尚不可读'}`;option.disabled=!floor.available;select.append(option);if(floor.current)select.value=option.value;}
+    const rail=dom.$('#scout-floor-rail');
+    rail.replaceChildren();
+    for(const floor of result.floors){
+      const button=env.document.createElement('button');
+      button.type='button';
+      button.value=floor.depth+':'+floor.branch;
+      button.dataset.available=String(floor.available);
+      button.textContent=floor.depth+'F'+(floor.branch?' · 支线 '+floor.branch:'')+(floor.current?' · 当前':'');
+      button.title='第 '+floor.depth+' 层'+(floor.available?'':' · 文件尚不可读');
+      button.addEventListener('click',()=>{
+        if(button.disabled||select.value===button.value)return;
+        select.value=button.value;
+        select.dispatchEvent(new Event('change',{bubbles:true}));
+      });
+      rail.append(button);
+    }
+    scoutingControls();
     dom.$('#scout-source').textContent=`槽位 ${source.slot} · 角色保存于第 ${source.depth} 层${source.branch?` / 支线 ${source.branch}`:''} · 游戏 ${source.version_name||`版本码 ${source.version}`} · ${dom.fmtTime(source.modified)}`;
   }
 
@@ -71,7 +111,89 @@ export function createScouting(modules) {
     finally{if(serial===feature.scoutSerial){feature.scoutBusy=false;scoutingControls();}}
   }
 
-  function scoutingList(id,rows,describe,empty){const target=dom.$('#'+id);target.replaceChildren();for(const row of rows){const li=env.document.createElement('li');li.textContent=describe(row);target.append(li);}if(!rows.length){const li=env.document.createElement('li');li.textContent=empty;target.append(li);}}
+  function annotationKind(row){
+    if(row.terrain===16||row.name==='隐藏门')return 'door';
+    if([17,18,19].includes(row.terrain))return 'trap';
+    return 'feature';
+  }
+
+  function bindAnnotation(node,row,kind,result,button){
+    const map=result.map,cell=(row.y-1)*map.width+row.x-1;
+    if(row.x<1||row.x>map.width||row.y<1||row.y>map.height||!(map.tiles[cell]>=0))return;
+    node.dataset.cell=String(cell);
+    annotations.push({node,cell,kind});
+    const locate=()=>{
+      if(feature.scoutResult!==result)return;
+      dom.$('#scout-map-panel').open=true;
+      selectScoutMapCell(cell,true);
+    };
+    button.setAttribute('aria-label','在地图定位'+row.name+' '+feature.scoutCoordinate(row));
+    button.addEventListener('click',locate);
+    if(node!==button)node.addEventListener('click',event=>{
+      if(!event.target.closest?.('button, a, input'))locate();
+    });
+  }
+
+  function coordinateChip(row){
+    const chip=env.document.createElement('span');
+    chip.className='scout-coord';
+    chip.textContent=feature.scoutCoordinate(row);
+    return chip;
+  }
+
+  function scoutingList(id,rows,result,describe,empty){
+    const target=dom.$('#'+id);
+    target.replaceChildren();
+    for(const row of rows){
+      const li=env.document.createElement('li'),button=env.document.createElement('button');
+      button.type='button';
+      button.className='scout-location';
+      button.append(coordinateChip(row),env.document.createTextNode(' '+describe(row)));
+      bindAnnotation(li,row,id==='scout-traps'?'trap':annotationKind(row),result,button);
+      li.append(button);
+      target.append(li);
+    }
+    if(!rows.length){
+      const li=env.document.createElement('li');
+      li.textContent=empty;
+      target.append(li);
+    }
+  }
+
+  function applyScoutFilter(next){
+    filter=next;
+    const visible=kind=>next==='all'||kind===next;
+    for(const {node,kind} of annotations)node.hidden=!visible(kind);
+    const featureVisible=next==='all'||next==='door'||next==='trap'&&annotations.some(a=>a.kind==='trap'&&a.node.parentNode===dom.$('#scout-features'));
+    dom.$('#scout-feature-section').hidden=!featureVisible;
+    for(const kind of ['heap','trap','mob'])dom.$('#scout-'+kind+'-section').hidden=!visible(kind);
+    const empty=dom.$('#scout-door-empty');
+    empty.hidden=next!=='door'||annotations.some(a=>a.kind==='door');
+    dom.$('#scout-features').hidden=!empty.hidden;
+    for(const button of dom.$('#scout-filters').children)button.setAttribute('aria-pressed',String(next===button.value));
+    const selected=feature.scoutMapView.selected;
+    if(next!=='all'&&!annotations.some(a=>a.cell===selected&&visible(a.kind))){
+      feature.scoutMapView.selected=-1;
+      dom.$('#scout-cell-info').textContent='点击格子查看';
+      for(const {node} of annotations)node.classList.remove('located');
+    }else if(selected>=0)selectScoutMapCell(selected);
+    drawScoutMap();
+  }
+
+  function renderScoutFilters(){
+    const rail=dom.$('#scout-filters');
+    rail.replaceChildren();
+    for(const [kind,label] of Object.entries(filters)){
+      const button=env.document.createElement('button');
+      button.type='button';
+      button.value=kind;
+      const count=new Set(annotations.filter(a=>a.kind===kind).map(a=>a.cell)).size;
+      button.textContent=kind==='all'?label:label+' '+count;
+      button.addEventListener('click',()=>applyScoutFilter(kind));
+      rail.append(button);
+    }
+    applyScoutFilter('all');
+  }
 
   function showScoutedItem(item,result){
     const source=result.source,label=`槽位 ${source.slot} · 第 ${result.depth} 层${result.branch?` / 支线 ${result.branch}`:''} · ${dom.fmtTime(source.floor_modified)}`;
@@ -85,20 +207,71 @@ export function createScouting(modules) {
   }
 
   function scoutingCards(id,rows,result,describe,empty){
-    const target=dom.$('#'+id);target.replaceChildren();if(!rows.length){const p=env.document.createElement('p');p.textContent=empty;target.append(p);return;}
-    for(const row of rows){const isMob=id.endsWith('mobs'),card=env.document.createElement(isMob?'details':'section');card.className='scout-card';const heading=env.document.createElement(isMob?'summary':'h3');heading.textContent=`${row.name} ${feature.scoutCoordinate(row)}`;if(row.reference){const name=env.document.createElement('button');name.type='button';name.className='reference-link';name.innerHTML=modules.references.referenceNameHTML(row.reference.id,row.name);name.addEventListener('click',event=>{event.preventDefault();event.stopPropagation();modules.app.showReference({...row.reference,lookup_context:{capture_context:true,ignore_drafts:true,source:{mode:'example'},params:{depth:result.depth},conditions:'正常基础状态的独立参考，未带入当前生物临时状态。'}},'4.0.2');});modules.references.bindReferencePreview(name,{...row.reference,name:row.name},{params:{depth:result.depth}});heading.replaceChildren(name,env.document.createTextNode(' '+feature.scoutCoordinate(row)));}const note=env.document.createElement('p');note.className='muted';note.textContent=describe(row);card.append(heading,note);
-      for(const item of row.items){const button=env.document.createElement('button');button.type='button';button.className='secondary';button.innerHTML=modules.references.referenceNameHTML(publicReferenceId({...item,revealed:true}),item.name)+` ×${item.quantity}${item.cursed===true?' · 诅咒':''}`;button.addEventListener('click',()=>feature.showScoutedItem(item,result));modules.references.bindReferencePreview(button,{id:item.key,name:item.name},{item:{...item,revealed:true},params:{...(item.level==null?{}:{level:item.level}),...(item.tier?{tier:item.tier}:{})}});card.append(button);}
-      if(row.reference){const button=env.document.createElement('button');button.type='button';button.className='secondary';button.textContent='查正常数值与随机掉落';button.addEventListener('click',()=>modules.app.showReference({...row.reference,lookup_context:{capture_context:true,ignore_drafts:true,source:{mode:'example'},params:{depth:result.depth},conditions:'正常基础状态的独立参考；角色等级默认1、累计成功掉落默认0。未将当前生物的状态或本局掉落计数代入。'}},'4.0.2'));card.append(button);}
-      if(!row.items.length){const p=env.document.createElement('p');p.textContent='未保存随身物品；随机掉落另查怪物图鉴。';card.append(p);}target.append(card);
+    const target=dom.$('#'+id),isMob=id.endsWith('mobs'),onMap=id.startsWith('scout-');
+    target.replaceChildren();
+    if(!rows.length){
+      const message=env.document.createElement('p');
+      message.textContent=empty;target.append(message);return;
+    }
+    for(const row of rows){
+      const card=env.document.createElement(isMob?'details':'section'),heading=env.document.createElement(isMob?'summary':'h3');
+      card.className='scout-card';
+      const openReference=conditions=>{
+        if(!target.contains(card)||onMap&&feature.scoutResult!==result)return;
+        modules.app.showReference({...row.reference,lookup_context:{capture_context:true,ignore_drafts:true,source:{mode:'example'},params:{depth:result.depth},conditions}},'4.0.2');
+      };
+      heading.append(coordinateChip(row),env.document.createTextNode(' '));
+      if(row.reference){
+        const name=env.document.createElement('button');
+        name.type='button';name.className='reference-link';
+        name.innerHTML=modules.references.referenceNameHTML(row.reference.id,row.name);
+        name.addEventListener('click',event=>{
+          event.preventDefault();event.stopPropagation();
+          openReference('正常基础状态的独立参考，未带入当前生物临时状态。');
+        });
+        modules.references.bindReferencePreview(name,{...row.reference,name:row.name},{params:{depth:result.depth}});
+        heading.append(name);
+      }else heading.append(env.document.createTextNode(row.name));
+      const note=env.document.createElement('p');
+      note.className='muted';note.textContent=describe(row);
+      card.append(heading,note);
+      for(const item of row.items){
+        const button=env.document.createElement('button');
+        button.type='button';button.className='secondary';
+        button.innerHTML=modules.references.referenceNameHTML(publicReferenceId({...item,revealed:true}),item.name)+` ×${item.quantity}${item.cursed===true?' · <span class="scout-curse">诅咒</span>':''}`;
+        button.addEventListener('click',()=>{
+          if(target.contains(card)&&(!onMap||feature.scoutResult===result))feature.showScoutedItem(item,result);
+        });
+        modules.references.bindReferencePreview(button,{id:item.key,name:item.name},{item:{...item,revealed:true},params:{...(item.level==null?{}:{level:item.level}),...(item.tier?{tier:item.tier}:{})}});
+        card.append(button);
+      }
+      if(row.reference){
+        const more=env.document.createElement('button');
+        more.type='button';more.className='secondary';more.textContent='查正常数值与随机掉落';
+        more.addEventListener('click',()=>openReference('正常基础状态的独立参考；角色等级默认1、累计成功掉落默认0。未将当前生物的状态或本局掉落计数代入。'));
+        card.append(more);
+      }
+      if(!row.items.length){
+        const none=env.document.createElement('p');
+        none.textContent=isMob?'未保存随身物品；随机掉落另查怪物图鉴。':'此处未保存物品。';
+        card.append(none);
+      }
+      if(onMap){
+        const locate=env.document.createElement('button');
+        locate.type='button';locate.className='scout-locate';locate.textContent='定位';
+        bindAnnotation(card,row,isMob?'mob':'heap',result,locate);card.append(locate);
+      }
+      target.append(card);
     }
   }
 
   function renderScouting(result){
-    feature.scoutResult=result;resetScoutMap();
+    feature.scoutResult=result;annotations.length=0;filter='all';resetScoutMap();
     dom.$('#scout-title').textContent=`第 ${result.depth} 层 · ${result.branch?`支线 ${result.branch}`:'主地牢'} · 存档探查`;
     dom.$('#scout-snapshot').textContent=`槽位 ${result.source.slot} · 楼层保存于 ${dom.fmtTime(result.source.floor_modified)} · ${result.item_count} 项仍保存的物品 · 非实时视野`;
-    scoutingList('scout-features',result.features,row=>`${feature.scoutCoordinate(row)} ${row.name}${row.hidden?' · 主动揭示':''}`,'没有保存所列门、楼梯或设施。');
-    scoutingList('scout-traps',result.traps,row=>`${feature.scoutCoordinate(row)} ${row.name} · ${row.active?'可触发':'已失效'} · ${row.visible?'游戏内已显示':'尚未显示，主动揭示'}`,'没有保存陷阱对象。');
+    const features=result.features.filter(row=>annotationKind(row)!=='trap'||!result.traps.some(trap=>trap.x===row.x&&trap.y===row.y));
+    scoutingList('scout-features',features,result,row=>`${row.name}${row.hidden?' · 主动揭示':''}`,'没有保存所列门、楼梯或设施。');
+    scoutingList('scout-traps',result.traps,result,row=>`${row.name} · ${row.active?'可触发':'已失效'} · ${row.visible?'游戏内已显示':'尚未显示，主动揭示'}`,'没有保存陷阱对象。');
     feature.scoutingCards('scout-heaps',result.heaps,result,row=>`${row.seen?'游戏内已看见':'游戏内尚未看见'}${row.hidden?' · 隐藏':''}${row.haunted?' · 闹鬼':''} · 取得需符合容器或购买条件`,'没有仍保存的地面或容器物品。');
     feature.scoutingCards('scout-mobs',result.mobs,result,row=>`${row.hp==null?'生命未确认':`保存生命 ${row.hp}${row.ht==null?'':' / '+row.ht}`} · 所列物品仅为生物随身保存记录`,'没有保存的生物。');
     const map=result.map;
@@ -106,7 +279,7 @@ export function createScouting(modules) {
     const symbols={0:' ',5:'+',6:'/',10:'+',16:'?',17:'^',18:'^',19:'_',7:'<',8:'>',21:'+',22:'>',24:'O',29:'~',37:'<',15:'%',30:'%',31:'+',38:'+'};
     for(const tile of ground)symbols[tile]='.';for(const tile of walls)symbols[tile]='#';for(const tile of obstacles)symbols[tile]='X';
     const lines=[];for(let y=0;y<map.height;y++)lines.push(String(y+1).padStart(3,' ')+' '+map.tiles.slice(y*map.width,(y+1)*map.width).map((tile,x)=>y*map.width+x===map.hero?'@':symbols[tile]??'U').join(''));
-    dom.$('#scout-map-text').textContent=lines.join('\n');dom.$('#scout-result').hidden=false;drawScoutMap();
+    dom.$('#scout-map-text').textContent=lines.join('\n');dom.$('#scout-result').hidden=false;dom.$('#scout-map-panel').open=true;renderScoutFilters();scoutingControls();
   }
 
   function scoutMapGeometry(){
@@ -132,6 +305,7 @@ export function createScouting(modules) {
     cancelScoutMapDrag();Object.assign(feature.scoutMapView,{zoom:1,panX:0,panY:0,selected:-1,width:0,height:0});
     dom.$('#scout-cell-info').replaceChildren();dom.$('#scout-cell-info').textContent='点击格子查看';
     dom.$('#scout-map').setAttribute('aria-label','楼层地图');dom.$('#scout-map-scale').textContent='100%';
+    for(const {node} of annotations)node.classList.remove('located');
     if(clear){if(dom.$('#scout-map-dialog').open)dom.$('#scout-map-dialog').close();dom.$('#scout-map').width=1;dom.$('#scout-map').height=1;}
     else drawScoutMap();
   }
@@ -156,20 +330,38 @@ export function createScouting(modules) {
       if(tile>=0&&atlas&&Number.isInteger(frame)&&frame>=0&&frame<256){
         if((tile===29||tile===39)&&water)ctx.drawImage(water,px,py,g.size,g.size);
         ctx.drawImage(atlas,(frame%16)*16,Math.floor(frame/16)*16,16,16,px,py,g.size,g.size);
-        if(tile===16){ctx.strokeStyle='#f4d69c';ctx.lineWidth=Math.max(1,g.size*.1);ctx.strokeRect(px+g.size*.18,py+g.size*.18,g.size*.6,g.size*.6);}
       }else{ctx.fillStyle=tile<0?'#10180f':colors[tile]||'#a879ae';ctx.fillRect(px,py,Math.max(.1,g.size-(g.size>=4?.6:0)),Math.max(.1,g.size-(g.size>=4?.6:0)));}
+      let accent;
+      if(tile===16&&(filter==='all'||filter==='door'))accent='#f4d69c';
+      else if(filter==='all'&&(tile===7||tile===37))accent='#72c8b6';
+      else if(filter==='all'&&[8,21,22].includes(tile))accent='#e7a464';
+      if(accent){
+        ctx.strokeStyle=accent;ctx.lineWidth=Math.max(1,g.size*.065);
+        ctx.strokeRect(px+g.size*.08,py+g.size*.08,g.size*.84,g.size*.84);
+      }
     }
     ctx.lineWidth=Math.max(1,g.size*.08);
     if(Array.isArray(map.markers)){
       const items=scoutTexture(map.art?.items_url||map.art?.items);
       for(const marker of map.markers){
+        if(filter!=='all'&&filter!==marker.kind)continue;
         const pos=marker.pos;if(!Number.isInteger(pos)||pos<0||pos>=map.tiles.length||map.tiles[pos]<0)continue;
         const px=g.left+(pos%map.width)*g.size,py=g.top+Math.floor(pos/map.width)*g.size,icon=scoutTexture(map.art?.icons?.[marker.icon]);
         if(icon){const ratio=g.size/Math.max(icon.naturalWidth,icon.naturalHeight),w=icon.naturalWidth*ratio,h=icon.naturalHeight*ratio;ctx.drawImage(icon,px+(g.size-w)/2,py+(g.size-h)/2,w,h);}
         else if(items&&Number.isInteger(marker.sprite_frame)){const frame=marker.sprite_frame;ctx.drawImage(items,(frame%16)*16,Math.floor(frame/16)*16,16,16,px,py,g.size,g.size);}
-        else{ctx.strokeStyle=marker.kind==='mob'?'#96c8ef':marker.kind==='trap'?'#f49c87':'#f4d69c';ctx.lineWidth=Math.max(1,g.size*.08);ctx.strokeRect(px+g.size*.18,py+g.size*.18,g.size*.6,g.size*.6);}
+        if(marker.kind==='trap'&&!icon&&!Number.isInteger(marker.sprite_frame)){
+          ctx.fillStyle='#f06a62';
+          ctx.fillRect(px+g.size*.44,py+g.size*.23,g.size*.12,g.size*.35);
+          ctx.fillRect(px+g.size*.44,py+g.size*.65,g.size*.12,g.size*.12);
+        }
+        ctx.strokeStyle=marker.kind==='mob'?'#96c8ef':marker.kind==='trap'?'#f06a62':'#e8b25c';
+        ctx.lineWidth=Math.max(1,g.size*.06);ctx.strokeRect(px+g.size*.06,py+g.size*.06,g.size*.88,g.size*.88);
       }
-    }else for(const [rows,color] of [[feature.scoutResult.heaps,'#f4d69c'],[feature.scoutResult.mobs,'#96c8ef']])for(const row of rows){if(map.tiles[(row.y-1)*map.width+row.x-1]<0)continue;ctx.strokeStyle=color;ctx.strokeRect(g.left+(row.x-.82)*g.size,g.top+(row.y-.82)*g.size,g.size*.6,g.size*.6);}
+    }else for(const {cell,kind} of annotations){
+      if(kind==='feature'||filter!=='all'&&filter!==kind)continue;
+      ctx.strokeStyle=kind==='mob'?'#96c8ef':kind==='trap'?'#f06a62':'#e8b25c';
+      ctx.strokeRect(g.left+(cell%map.width+.1)*g.size,g.top+(Math.floor(cell/map.width)+.1)*g.size,g.size*.8,g.size*.8);
+    }
     if(map.hero!==null&&map.hero>=0&&map.tiles[map.hero]>=0){ctx.fillStyle='#fff0c9';ctx.fillRect(g.left+(map.hero%map.width+.33)*g.size,g.top+(Math.floor(map.hero/map.width)+.33)*g.size,g.size*.3,g.size*.3);}
     if(previous.selected>=0){ctx.strokeStyle='#ffe2a0';ctx.lineWidth=2;ctx.strokeRect(g.left+previous.selected%map.width*g.size,g.top+Math.floor(previous.selected/map.width)*g.size,g.size,g.size);}
     dom.$('#scout-map-scale').textContent=Math.round(previous.zoom*100)+'%';dom.$('#scout-map-minus').disabled=previous.zoom<=1;dom.$('#scout-map-plus').disabled=previous.zoom>=12;
@@ -189,14 +381,31 @@ export function createScouting(modules) {
     return x>=0&&y>=0&&x<map.width&&y<map.height?y*map.width+x:-1;
   }
 
-  function selectScoutMapCell(index){
+  function selectScoutMapCell(index,fromList=false){
     if(!feature.scoutResult||index<0||index>=feature.scoutResult.map.tiles.length)return;
     const result=feature.scoutResult,map=result.map,x=index%map.width+1,y=Math.floor(index/map.width)+1,tile=map.tiles[index];feature.scoutMapView.selected=index;
+    let firstMatch=null;
+    for(const {node,cell} of annotations){
+      const selected=cell===index&&!node.hidden;
+      node.classList.toggle('located',selected);
+      if(selected&&!firstMatch)firstMatch=node;
+    }
+    if(fromList){
+      const g=scoutMapGeometry();
+      feature.scoutMapView.panX=(map.width/2-x+.5)*g.size;
+      feature.scoutMapView.panY=(map.height/2-y+.5)*g.size;
+    }else if(firstMatch){
+      const pane=dom.$('#scout-intel');
+      if(pane.scrollHeight>pane.clientHeight){
+        const rect=firstMatch.getBoundingClientRect(),bounds=pane.getBoundingClientRect();
+        if(rect.top<bounds.top||rect.bottom>bounds.bottom)pane.scrollTop+=rect.top-bounds.top;
+      }
+    }
     const target=dom.$('#scout-cell-info');target.replaceChildren();const heading=env.document.createElement('strong');heading.textContent=`(${x}, ${y}) · ${tile<0?'未探索':map.terrain_names?.[tile]||'未识别地形 '+tile}`;target.append(heading);dom.$('#scout-map').setAttribute('aria-label','楼层地图 · '+heading.textContent);
     if(tile>=0){
       if(map.hero===index){const p=env.document.createElement('p');p.textContent='角色保存位置';target.append(p);}
-      for(const [kind,rows] of [['heap',result.heaps],['trap',result.traps],['mob',result.mobs]])for(const row of rows){
-        if(row.x!==x||row.y!==y)continue;const p=env.document.createElement('p');p.textContent=row.name+(row.haunted?' · 闹鬼':'')+(kind==='trap'?' · '+(row.active?'可触发':'已失效'):kind==='mob'&&row.hp!=null?' · 保存生命 '+row.hp+(row.ht==null?'':'/'+row.ht):'');target.append(p);
+      for(const [kind,rows] of [['feature',result.features],['heap',result.heaps],['trap',result.traps],['mob',result.mobs]])for(const row of rows){
+        if(row.x!==x||row.y!==y||filter!=='all'&&filter!==(kind==='feature'?annotationKind(row):kind))continue;const p=env.document.createElement('p');p.textContent=row.name+(row.haunted?' · 闹鬼':'')+(kind==='trap'?' · '+(row.active?'可触发':'已失效'):kind==='mob'&&row.hp!=null?' · 保存生命 '+row.hp+(row.ht==null?'':'/'+row.ht):'');target.append(p);
         for(const item of row.items||[]){const button=env.document.createElement('button');button.type='button';button.className='text-button';button.textContent=`${item.name} ×${item.quantity}`;button.addEventListener('click',()=>{if(feature.scoutResult===result)feature.showScoutedItem(item,result);});target.append(button);}
       }
     }
@@ -227,6 +436,10 @@ export function createScouting(modules) {
     });
     if(typeof env.ResizeObserver==='function')new env.ResizeObserver(drawScoutMap).observe(dom.$('#scout-map-viewport'));
     if(typeof env.window!=='undefined'){env.window.addEventListener('blur',cancelScoutMapDrag);env.window.addEventListener('resize',drawScoutMap);}
+    dom.$('#scout-seal').addEventListener('click',()=>{
+      const consent=dom.$('#scout-reveal');
+      consent.checked=false;consent.dispatchEvent(new Event('change',{bubbles:true}));consent.focus();
+    });
     dom.$('#scout-refresh').addEventListener('click',loadScouting);
     dom.$('#scout-floor').addEventListener('change',()=>{feature.scoutSerial++;feature.scoutBusy=false;dom.$('#scout-reveal').checked=false;clearScoutingResult();scoutingControls();dom.$('#scout-status').textContent='已更换楼层；勾选并主动揭示后查看。';});
     dom.$('#scout-reveal').addEventListener('change',()=>{if(!dom.$('#scout-reveal').checked){feature.scoutSerial++;feature.scoutBusy=false;clearScoutingResult();dom.$('#scout-status').textContent='隐藏内容已收起；游戏文件未改变。';}scoutingControls();});

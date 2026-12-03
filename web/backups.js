@@ -40,7 +40,7 @@ export function createBackups(modules) {
   }
 
   function syncBackupContext(context){
-    if(context===feature.backupContext)return;
+    if(context===feature.backupContext){checkRestoreScope();return;}
     rememberBackupMetadataDraft();
     const changed=!!feature.backupContext;
     feature.backupContext=context;feature.backupState=null;feature.manageTarget=null;feature.repairTarget=null;feature.historyRepairTarget=null;feature.restorePreview++;feature.backupViewKeys.clear();
@@ -55,6 +55,9 @@ export function createBackups(modules) {
     dom.$('#repair-timeline').hidden=true;
     dom.$('#repair-history').hidden=true;dom.$('#history-repair-dialog').close();
     dom.$('#backup-storage').textContent=context?'正在读取当前目录的备份占用…':'服务未连接，备份占用暂不可确认。';
+    dom.$('#backup-quota-bar').hidden=true;
+    dom.$('#backup-quota-amount').textContent=context?'正在读取…':'占用未知';
+    dom.$('#restore-confirm').checked=false;dom.$('#restore-approval').disabled=true;dom.$('#restore-submit').disabled=true;
     dom.$('#restore-dialog').close();feature.restoreTarget=null;dom.$('#manage-dialog').close();dom.$('#repair-dialog').close();
     dom.$('#manage-form').dataset.context='';dom.$('#repair-form').dataset.context='';
     for(const selector of ['#backup-history','#backup-retained','#backup-undo','#backup-nodes'])dom.$(selector).replaceChildren();
@@ -67,10 +70,36 @@ export function createBackups(modules) {
     return Number.isInteger(row.version)?(row.version<850?`当前${escapeHTML(store.state?.catalog_version||'参考游戏')}无法继续此旧档，需对应旧版游戏。`:''):'来源版本未知，请核对来源游戏版本。';
   }
 
+  function hasSaveTime(saved){return Number.isFinite(saved)&&saved>0&&saved<=8.64e12;}
+
+  function relativeSaveTime(saved){
+    const age=env.Date.now()/1000-saved;
+    return age<0?'晚于当前时间':`${feature.ageLabel(age)}前`;
+  }
+
+  function saveTime(row){
+    if(!hasSaveTime(row?.saved))return '<span class="muted">游戏保存时间未知</span>';
+    const saved=row.saved, date=dom.fmtTime(saved).split(' ')[0];
+    return `<div class="save-stamp"><span>保存于 <time datetime="${new Date(saved*1000).toISOString()}">${escapeHTML(date)} <b>${escapeHTML(dom.shortTime(saved))}</b></time></span><span class="save-age" data-backup-saved="${saved}">${relativeSaveTime(saved)}</span></div>`;
+  }
+
+  function saveProfile(row, previous){
+    const warning=row?.warning?`<p class="rule-warning">${escapeHTML(row.warning)}</p>`:'';
+    if(!row||row.empty)return `<p class="muted">没有可读取的完整进度</p>${warning}`;
+    const hero=`${escapeHTML(feature.classNames[row.class]||row.class||'未知职业')} Lv.${escapeHTML(row.level??'未知')} · 第 ${escapeHTML(row.depth??'未知')} 层${row.branch?'（支线）':''}`;
+    const hp=Number.isFinite(row.hp)?row.hp:null, ht=Number.isFinite(row.ht)&&row.ht>0?row.ht:null;
+    const change=hp!==null&&Number.isFinite(previous?.hp)?hp-previous.hp:null;
+    const delta=change===null?'':`<span class="metric-delta ${change>0?'gain':change<0?'loss':''}">${change>0?'+':''}${change} HP</span>`;
+    const health=hp!==null&&ht!==null?`<progress aria-label="生命 ${hp}/${ht}" max="${ht}" value="${Math.max(0,Math.min(hp,ht))}"></progress>`:'';
+    const items=(row.equipment||[]).map(item=>`<li>${escapeHTML(item.location)} · ${escapeHTML(item.name)} ${escapeHTML((item.details||[]).join(' · '))}</li>`).join('');
+    return `<div class="save-profile"><div class="save-vitals${health&&hp/ht<=.4?' low':''}"><div><strong>${hero}</strong><b>${hp??'—'} / ${ht??'—'} HP</b>${delta}</div>${health}</div>
+      <p>金币 ${escapeHTML(row.gold??'未知')} · 基础力量 ${escapeHTML(row.strength??'未知')}</p>
+      ${items?`<ul class="save-equipment" aria-label="装备概要">${items}</ul>`:'<p>无可核对的装备记录</p>'}
+      <small>版本码 ${escapeHTML(row.version??'未知')}${row.duration!=null?` · 本局行动时间 ${escapeHTML(row.duration)} 回合`:''}</small>${warning}</div>`;
+  }
+
   function backupSummary(row){
-    if(!row || row.empty)return `<p>没有可读取的完整进度</p>${row?.warning?`<p>${escapeHTML(row.warning)}</p>`:''}`;
-    const items=(row.equipment||[]).map(i=>`${escapeHTML(i.location)}：${escapeHTML(i.name)} ${escapeHTML((i.details||[]).join(' · '))}`).join('<br>');
-    return `<p><strong>${escapeHTML(feature.classNames[row.class]||row.class)} Lv.${escapeHTML(row.level??'未知')} · 第 ${escapeHTML(row.depth)} 层${row.branch?'（支线）':''}</strong><br>生命 ${escapeHTML(row.hp??'未知')}/${escapeHTML(row.ht??'未知')} · 金币 ${escapeHTML(row.gold??'未知')} · 基础力量 ${escapeHTML(row.strength??'未知')}${row.duration!=null?`<br>本局行动时间 ${escapeHTML(row.duration)} 回合`:''}<br>版本码 ${escapeHTML(row.version??'未知')} · 游戏保存 ${dom.fmtTime(row.saved)}${items?`<br>${items}`:''}</p>`;
+    return (row&&!row.empty?saveTime(row):'')+saveProfile(row);
   }
 
   async function loadBackups(){
@@ -82,7 +111,13 @@ export function createBackups(modules) {
       const result=await response.json();if(context!==store.state?.backup_context||result.context!==context)return;
       feature.backupState=result;dom.$('#backup-enabled').checked=feature.backupState.enabled;
       dom.$('#backup-status').textContent=[feature.backupState.error,feature.backupState.notice,['blocked','paused'].includes(feature.backupState.health)?feature.healthName({...feature.backupState,state:feature.backupState.health}):''].filter(Boolean).join(' · ');
-      const amount=feature.backupState.storage_bytes==null?'暂时无法读取':`${(feature.backupState.storage_bytes/1048576).toFixed(2)} MiB`;
+      const bytes=feature.backupState.storage_bytes;
+      const amount=bytes==null?'暂时无法读取':`${(bytes/1048576).toFixed(2)} MiB`;
+      const meter=dom.$('#backup-quota-bar'),limit=feature.backupState.storage_limit;
+      meter.hidden=!Number.isFinite(bytes)||!(limit>0);
+      if(!meter.hidden){meter.max=limit;meter.value=bytes;meter.classList.toggle('full',bytes>=limit);}
+      const compact=bytes>0&&bytes<1048576?`${(bytes/1024).toFixed(1)} KiB`:amount;
+      dom.$('#backup-quota-amount').textContent=meter.hidden?'占用未知':`${compact} / ${(limit/1048576).toFixed(0)} MiB`;
       dom.$('#backup-storage').textContent=`活动备份 ${amount} / ${(feature.backupState.storage_limit/1048576).toFixed(0)} MiB · ${feature.backupState.records_available===false?'历史记录暂不可读取':`${feature.backupState.history.length} 份不同进度`}。达到上限会停止新增，固定的记录不能移出。`;
       const sizes=feature.backupState.storage_breakdown;
       if(sizes)dom.$('#backup-storage').textContent+=` 总占用 ${(sizes.total/1048576).toFixed(2)} MiB（活动库含索引 ${(sizes.active/1048576).toFixed(2)}、移出副本 ${(sizes.retained/1048576).toFixed(2)}、损坏隔离 ${(sizes.quarantine/1048576).toFixed(2)}、本存档目录回档前副本 ${(sizes.before_restore/1048576).toFixed(2)}、中断暂存 ${((sizes.interrupted_stage||0)/1048576).toFixed(2)}）。保留副本不会自动删除。`;
@@ -91,7 +126,8 @@ export function createBackups(modules) {
       if(active&&!slots.includes(active))slots.push(active);
       if(!slots.length)slots.push(1);
       slots.sort((a,b)=>a-b);
-      dom.$('#backup-slot').innerHTML=slots.map(slot=>`<option value="${slot}">槽位 ${slot}${feature.backupState.slots.some(row=>row.slot===slot)?'':'（暂无活动备份）'}</option>`).join('');
+      const options=slots.map(slot=>`<option value="${slot}">槽位 ${slot}${feature.backupState.slots.some(row=>row.slot===slot)?'':'（暂无活动备份）'}</option>`).join('');
+      if(dom.$('#backup-slot').innerHTML!==options)dom.$('#backup-slot').innerHTML=options;
       dom.$('#backup-slot').value=slots.includes(Number(selected))&&selected?selected:String(active||slots[0]);
       dom.$('#repair-timeline').hidden=!feature.backupState.repair_timeline_available;
       dom.$('#repair-history').hidden=!feature.backupState.repair_history_available;
@@ -101,21 +137,35 @@ export function createBackups(modules) {
     finally{feature.backupLoading=false;modules.workspace.renderWebExitReceipt();}
   }
 
+  function observationTags(labels,id){
+    if(!Array.isArray(labels)||!labels.length)return '';
+    const tag=label=>`<span>${escapeHTML(label)}</span>`;
+    const content=labels.length<=3?labels.map(tag).join(''):`${tag(labels[0])}<details class="observation-fold"><summary data-observations="${id}">另 ${labels.length-1} 个观察时点</summary><div>${labels.slice(1).map(tag).join('')}</div></details>`;
+    return `<div class="node-tags" aria-label="助手观察时点">${content}</div>`;
+  }
+
   function backupCard(row, labels='', mode='history'){
     const invalid=row.integrity?.valid===false;
     const compatibility=backupCompatibility(row);
-    const tags=Array.isArray(labels)?`<div class="node-tags">${labels.map(label=>`<span>${escapeHTML(label)}</span>`).join('')}</div>`:'';
+    const id=escapeHTML(row.id),tags=observationTags(labels,id);
     const recovered=row.metadata_recovered?'原名称和固定状态无法确认；恢复时默认全部固定，请逐份核对。':'';
-    const imported=row.imported_at?`<br>导入登记 ${dom.fmtTime(row.imported_at)}`:'';
-    return `<article class="panel backup-card"><span class="tiny-label">${escapeHTML(row.label||'未命名进度')}${row.locked?' · 已固定':''}</span>${tags}<p class="restore-age" data-backup-saved="${row.saved}">将回到 ${feature.ageLabel(env.Date.now()/1000-row.saved)}前保存的进度</p>${feature.backupSummary(row)}<p class="muted">${row.recovered_at?'原观察时间未知 · 最近登记':mode==='history'?'最近观察':'观察时间'} <span data-backup-observed="${row.id}" data-backup-mode="${mode}">${dom.fmtTime(mode==='history'?row.last_seen:row.time)}</span>${imported}${recovered?`<br>${recovered}`:''}${compatibility?`<br>${compatibility}`:''}${invalid?`<br>不可用：${escapeHTML(row.integrity.error)}`:''}</p><div class="backup-actions"><button class="secondary" data-restore="${row.id}" ${invalid?'disabled':''}>预览并恢复</button><button class="quiet" data-manage="${row.id}">命名 / 固定</button><button class="quiet" data-export="${row.id}" ${invalid?'disabled':''}>导出</button><button class="quiet" data-remove="${row.id}" ${row.locked?'disabled':''}>移出</button></div></article>`;
+    const observed=mode==='history'?row.last_seen:row.time;
+    return `<article class="panel backup-card${row.locked?' pinned':''}">
+      <header>${saveTime(row)}<div class="save-name">${row.locked?'<span class="pinned-badge">★ 已固定</span>':''}${escapeHTML(row.label||'未命名进度')}</div></header>
+      ${saveProfile(row)}
+      <div class="save-observations">${tags}<small>${row.recovered_at?'原观察时间未知 · 最近登记':mode==='history'?'最近观察':'观察时间'} <span data-backup-observed="${id}" data-backup-mode="${mode}">${hasSaveTime(observed)?dom.fmtTime(observed):'未知'}</span>${row.imported_at?` · 导入登记 ${dom.fmtTime(row.imported_at)}`:''}</small></div>
+      ${[recovered,compatibility,invalid?`不可用：${escapeHTML(row.integrity.error)}`:''].filter(Boolean).map(note=>`<p class="rule-warning">${note}</p>`).join('')}
+      <div class="backup-actions"><button class="secondary" data-restore="${id}" title="将回到这份游戏保存的进度，先核对差异" ${invalid?'disabled':''}>预览并恢复</button><button class="quiet" data-manage="${id}">命名 / 固定</button><button class="quiet" data-export="${id}" ${invalid?'disabled':''}>导出</button><button class="quiet" data-remove="${id}" ${row.locked?'disabled':''}>移出</button></div></article>`;
   }
 
   function setBackupContent(selector,key,html){
     if(feature.backupViewKeys.get(selector)===key)return false;
     const holder=dom.$(selector),active=env.document.activeElement;
-    const focused=active&&holder.contains(active)?Object.entries(active.dataset).find(([name])=>['restore','manage','export','remove','rejoin','undo'].includes(name)):null;
+    const expanded=new Set([...holder.querySelectorAll('.observation-fold[open] > summary')].map(summary=>summary.dataset.observations));
+    const focused=active&&holder.contains(active)?Object.entries(active.dataset).find(([name])=>['restore','manage','export','remove','rejoin','undo','observations'].includes(name)):null;
     holder.innerHTML=html;feature.backupViewKeys.set(selector,key);
-    if(focused){const [name,value]=focused;const next=[...holder.querySelectorAll('button')].find(button=>button.dataset[name]===value);next?.focus({preventScroll:true});}
+    for(const summary of holder.querySelectorAll('[data-observations]'))summary.parentElement.open=expanded.has(summary.dataset.observations);
+    if(focused){const [name,value]=focused;const next=[...holder.querySelectorAll('button,summary')].find(control=>control.dataset[name]===value);next?.focus({preventScroll:true});}
     return true;
   }
 
@@ -142,24 +192,28 @@ export function createBackups(modules) {
       prior.labels.push(label);grouped.set(key,prior);
     }
     const changed=[];
-    const nodes=[...grouped.values()];
+    const bySave=(a,b)=>(b.saved||0)-(a.saved||0)||String(a.id).localeCompare(String(b.id));
+    const nodes=[...grouped.values()].sort((a,b)=>bySave(a.backup,b.backup));
     const nodeKey=JSON.stringify(nodes.map(r=>({...r,backup:{...r.backup,time:0,last_seen:0}})));
     if(setBackupContent('#backup-nodes',nodeKey,nodes.length?nodes.map(r=>backupCard(r.backup,r.labels,'node')).join(''):recordsUnavailable?'<p class="no-results">记录暂不可读取，备份文件仍保留。请查看上方原因，校验并恢复记录。</p>':'<p class="no-results">尚无时间节点；请在游戏中保存，让助手积累记录。</p>'))changed.push(dom.$('#backup-nodes'));
     const missing=(row?.nodes||[3600,1800,600,300,120,60,50,40,30,20,10].map(seconds=>({seconds,backup:null}))).filter(n=>!n.backup).map(n=>feature.nodeLabel(n.seconds));
     dom.$('#backup-node-gaps').textContent=recordsUnavailable?'旧时间节点暂不可确认；恢复记录后将重新积累。':missing.length?`尚未积累：${missing.join('、')}。节点按助手观察时间选择；卡片突出真正可恢复的游戏保存时间。`:'节点按助手观察时间选择；同一份游戏保存只显示一张卡片，无法回到尚未保存的画面。';
-    const own=feature.backupState?.history.filter(r=>r.slot===slot)||[];
+    const own=feature.backupState.history.filter(r=>r.slot===slot).sort(bySave);
     const terms=dom.$('#backup-search').value.toLowerCase().split(/\s+/).filter(Boolean),filter=dom.$('#backup-filter').value;
     const filtered=own.filter(r=>(filter!=='locked'||r.locked)&&(filter!=='named'||r.label)&&terms.every(term=>`${r.label} ${feature.classNames[r.class]||r.class} 第${r.depth}层 ${dom.fmtTime(r.saved)} ${dom.fmtTime(r.time)} ${dom.fmtTime(r.last_seen)}`.toLowerCase().includes(term)));
     let lastGroup='';
     const visibleHistory=filtered.slice(0,feature.backupHistoryLimit);
     const historyKey=JSON.stringify(visibleHistory.map(r=>({...r,last_seen:0})));
     const historyHTML=visibleHistory.length?visibleHistory.map(r=>{
-      const group=dom.fmtTime(r.time).split(' ')[0]+' · '+(feature.classNames[r.class]||r.class),heading=group!==lastGroup?`<h3 class="history-group">${escapeHTML(group)} · 记录时段</h3>`:'';lastGroup=group;
+      const group=hasSaveTime(r.saved)?dom.fmtTime(r.saved).split(' ')[0]:'保存日期未知',heading=group!==lastGroup?`<h3 class="history-group">${escapeHTML(group)}</h3>`:'';lastGroup=group;
       return heading+backupCard(r);
     }).join(''):recordsUnavailable?'<p>历史记录暂不可读取；原备份文件仍保留，请先处理上方记录错误。</p>':'<p>没有符合筛选的记录；试试其他名称或取消筛选。</p>';
     if(setBackupContent('#backup-history',historyKey,historyHTML))changed.push(dom.$('#backup-history'));
-    for(const age of dom.$$('[data-backup-saved]'))age.textContent=`将回到 ${feature.ageLabel(env.Date.now()/1000-Number(age.dataset.backupSaved))}前保存的进度`;
-    for(const observed of dom.$$('[data-backup-observed]')){const item=observed.dataset.backupMode==='history'?own.find(r=>r.id===observed.dataset.backupObserved):grouped.get(observed.dataset.backupObserved)?.backup;if(item)observed.textContent=dom.fmtTime(observed.dataset.backupMode==='history'?item.last_seen:item.time);}
+    for(const age of dom.$$('[data-backup-saved]'))age.textContent=relativeSaveTime(Number(age.dataset.backupSaved));
+    for(const observed of dom.$$('[data-backup-observed]')){
+      const id=observed.dataset.backupObserved,stamp=observed.dataset.backupMode==='history'?own.find(r=>r.id===id)?.last_seen:grouped.get(id)?.backup.time;
+      observed.textContent=hasSaveTime(stamp)?dom.fmtTime(stamp):'未知';
+    }
     dom.$('#backup-history-count').textContent=recordsUnavailable?`槽位 ${slot}：记录暂不可读取，数量尚未确认。`:`槽位 ${slot}：${filtered.length} / ${own.length} 份进度。重开同一种子、同职业时请按保存时间与行动进度核对。`;
     dom.$('#backup-more').hidden=filtered.length<=feature.backupHistoryLimit;
     dom.$('#backup-more').textContent=`显示更多历史（已显示 ${Math.min(feature.backupHistoryLimit,filtered.length)} / ${filtered.length}）`;
@@ -171,7 +225,7 @@ export function createBackups(modules) {
     const buttons=selector=>changed.flatMap(holder=>[...holder.querySelectorAll(selector)]);
     buttons('[data-rejoin]').forEach(b=>b.addEventListener('click',()=>modules.app.action(async()=>{await api.post('/api/backups',{action:'rejoin',file:b.dataset.rejoin,context});await feature.loadBackups();dom.toast(feature.backupState?.notice||'已重新加入');})));
     const undo=(feature.backupState?.undo||[]).filter(r=>r.slot===slot);
-    if(setBackupContent('#backup-undo',JSON.stringify(undo),undo.map(r=>`<article class="panel"><h3>可撤回上次回档 · ${dom.fmtTime(r.time)}</h3>${feature.backupSummary(r.before)}<button class="secondary" data-undo="${r.id}">撤回上次回档</button></article>`).join('')))changed.push(dom.$('#backup-undo'));
+    if(setBackupContent('#backup-undo',JSON.stringify(undo),undo.map(r=>`<article class="undo-banner"><div><h3>可撤回上次回档 · 槽位 ${slot}</h3><details><summary>回档于 ${dom.fmtTime(r.time)} · 查看原进度</summary>${feature.backupSummary(r.before)}</details></div><button class="secondary" data-undo="${escapeHTML(r.id)}">撤回上次回档</button></article>`).join('')))changed.push(dom.$('#backup-undo'));
     const find=id=>own.find(r=>r.id===id)||[...grouped.values()].find(r=>r.backup.id===id)?.backup;
     buttons('[data-restore]').forEach(b=>b.addEventListener('click',()=>modules.app.action(()=>openRestore(find(b.dataset.restore),context))));
     buttons('[data-manage]').forEach(b=>b.addEventListener('click',()=>openManage(find(b.dataset.manage),context)));
@@ -191,17 +245,81 @@ export function createBackups(modules) {
   }
 
   async function openRestore(row,context,operation='restore'){
-    const request=++feature.restorePreview;
+    const request=++feature.restorePreview, scope=restoreScope(row.slot);
+    if(feature.restoreTarget)lockRestore('正在重新读取目标与当前槽位…');
     const endpoint=operation==='undo'?'undo-preview':'preview';
-    const response=await env.fetch('/api/backups/'+endpoint+'?'+new env.URLSearchParams({slot:row.slot,id:row.id,context})),preview=await response.json();
-    if(!response.ok)throw new Error(preview.error);
-    if(context!==store.state?.backup_context||preview.context!==context)throw new Error('存档连接已变化，请重新选择备份并预览');
-    if(request!==feature.restorePreview)return;
-    openConfirm({...row,expected_current:preview.expected_current,
-      summary:operation==='undo'&&preview.original_existed===false?{empty:true}:preview.target},operation,preview.context);
-    const targetTitle=operation==='undo'?'撤回后回到的进度':'将恢复的进度';
-    const target=operation==='undo'&&preview.original_existed===false?'<p>回档前槽位为空；撤回后当前进度会完整保留，活动槽位将恢复为空。</p>':feature.backupSummary(preview.target);
-    dom.$('#restore-description').innerHTML=`<div class="restore-comparison"><section><h3>现在的进度</h3>${feature.backupSummary(preview.current)}</section><section><h3>${targetTitle}</h3>${target}</section></div><p>${preview.same_run?'种子和职业一致，请核对是否同一局冒险。':'不同冒险或无法确认是否同一局，请核对目标。'} ${backupCompatibility(preview.target)}</p>`;
+    try{
+      const response=await env.fetch('/api/backups/'+endpoint+'?'+new env.URLSearchParams({slot:row.slot,id:row.id,context}));
+      const preview=await response.json();
+      if(context!==store.state?.backup_context)throw new Error('存档连接已变化，请重新选择备份并预览');
+      if(request!==feature.restorePreview)return;
+      if(!response.ok)throw new Error(preview.error||'存档预览失败');
+      if(scope!==restoreScope(row.slot)||preview.context!==context)throw new Error('存档连接或槽位已变化，请重新预览');
+      if(!Object.hasOwn(preview,'expected_current')||!preview.current||!preview.target||
+        (preview.slot!=null&&preview.slot!==row.slot)||(preview.id!=null&&preview.id!==row.id))throw new Error('无法核对预览目标，请重新读取目录');
+      const summary=operation==='undo'&&preview.original_existed===false?{empty:true}:preview.target;
+      openConfirm({...row,expected_current:preview.expected_current,summary},operation,context,preview);
+    }catch(error){
+      if(context!==store.state?.backup_context)throw error;
+      if(request!==feature.restorePreview)return;
+      if(!feature.restoreTarget)throw error;
+      lockRestore(error.message+'。请重新预览。');
+    }
+  }
+
+  function restoreScope(slot){
+    const state=store.state, disk=state?.slots?.find(item=>item.id===slot);
+    return JSON.stringify([state?.started,state?.backup_context,state?.settings?.save_root,state?.settings_revision,
+      state?.active_slot,dom.$('#backup-slot').value,disk?.valid,disk?.modified,
+      state?.active_slot===slot&&state.settings?.mode==='save'?state.snapshot_content:null]);
+  }
+
+  function renderRestoreControls(){
+    const target=feature.restoreTarget, confirm=dom.$('#restore-confirm');
+    const stale=!target||target.stale, busy=Boolean(target?.busy);
+    confirm.disabled=stale||busy;
+    dom.$('#restore-approval').disabled=stale||!confirm.checked;
+    dom.$('#restore-submit').disabled=busy||(!stale&&!confirm.checked);
+    dom.$('#restore-repreview').disabled=!target||(busy&&!stale);
+  }
+
+  function lockRestore(message){
+    feature.restoreTarget.stale=true;
+    dom.$('#restore-confirm').checked=false;
+    renderRestoreControls();
+    dom.$('#restore-integrity').hidden=true;
+    dom.$('#restore-error').hidden=false;
+    dom.$('#restore-error').textContent=message;
+  }
+
+  function checkRestoreScope(){
+    const target=feature.restoreTarget;
+    if(target&&!target.stale&&target.scope!==restoreScope(target.slot)){
+      feature.restorePreview++;
+      lockRestore(target.operation==='remove'?'槽位或设置已变化，请返回列表重新选择备份。':'槽位、保存状态或设置已变化，请重新预览后核对。');
+    }
+  }
+
+  function saveInterval(current,target){
+    if(!hasSaveTime(current?.saved)||!hasSaveTime(target?.saved))return '保存时间差未知';
+    const diff=Math.round(target.saved-current.saved);
+    if(!diff)return '保存时间相同';
+    const seconds=Math.abs(diff),hours=Math.floor(seconds/3600),minutes=Math.floor(seconds%3600/60);
+    const remainder=String(seconds%60).padStart(seconds>=60?2:1,'0');
+    return `${diff<0?'回退':'前进'} ${hours?`${hours} 小时 `:''}${minutes?`${minutes} 分 `:''}${remainder} 秒`;
+  }
+
+  function restoreComparison(row,preview,undo){
+    const {current,same_run:sameRun}=preview, target=row.summary;
+    const compatibility=backupCompatibility(target);
+    return `<div class="restore-diff"><section class="diff-side">
+      <header><span class="diff-label">当前磁盘槽位</span><small>${preview.expected_current===null?'当前无槽位原件':'将先保留原件'}</small></header><h3>现在的进度 · 槽位 ${row.slot}</h3>
+      ${current.empty?'':saveTime(current)}${saveProfile(current)}
+      </section><span class="diff-arrow" aria-hidden="true">→</span><section class="diff-side restore-to">
+      <header><span class="diff-label">${undo?'撤回后回到的进度':'将恢复至此备份'}</span><strong class="time-diff">${saveInterval(current,target)}</strong></header>
+      <h3>${escapeHTML(undo?'回档前的槽位':row.label||'未命名进度')}</h3>
+      ${undo&&preview.original_existed===false?'<p>回档前槽位为空；撤回后当前进度会完整保留，活动槽位将恢复为空。</p>':(target.empty?'':saveTime(target))+saveProfile(target,current)}
+      </section></div><p class="diff-note">${sameRun?'种子和职业一致，请核对是否同一局冒险。':'不同冒险或无法确认是否同一局，请核对目标。'} ${compatibility}</p>`;
   }
 
   function backupReceiptSummary(row){
@@ -211,22 +329,31 @@ export function createBackups(modules) {
     return known.length?JSON.parse(JSON.stringify(Object.fromEntries(known.map(key=>[key,row[key]])))):null;
   }
 
-  function openConfirm(row, operation,context){
+  function openConfirm(row, operation,context,preview=null){
     if(context!==store.state?.backup_context){dom.toast('存档连接已变化，请重新选择备份。',true);return;}
     feature.restorePreview++;feature.restoreTarget={...row,summary:backupReceiptSummary(row.summary??(operation==='undo'?row.before:row)),
-      operation,context,root:feature.backupState?.save_root||store.state.settings.save_root};
-    dom.$('#restore-repreview').hidden=!['restore','undo'].includes(operation);
+      operation,context,root:feature.backupState?.save_root||store.state.settings.save_root,scope:restoreScope(row.slot),stale:false,busy:false};
+    const remove=operation==='remove',undo=operation==='undo',root=feature.restoreTarget.root;
+    dom.$('#restore-repreview').hidden=remove;
     const phrase={restore:'恢复槽位',undo:'撤回槽位',remove:'移出备份'}[operation];
-    dom.$('#restore-title').textContent={restore:'恢复前，核对这份进度',undo:'撤回上次回档',remove:'移出活动备份库'}[operation];
-    dom.$('#restore-description').innerHTML=operation==='undo'?`<h3>撤回后回到</h3>${feature.backupSummary(row.before)}<p>当前进度会另行完整保留。请先完全退出游戏。</p>`:operation==='remove'?`${feature.backupSummary(row)}<p>文件会移到本机备份保留目录；可重新导入。此操作可释放活动备份库容量。</p>`:feature.backupSummary(row);
+    dom.$('#restore-title').textContent=`${remove?'移出活动备份库':undo?'撤回上次回档':'核对并恢复'} · 槽位 ${row.slot}`;
+    dom.$('#restore-description').innerHTML=preview?restoreComparison(row,preview,undo):feature.backupSummary(undo?row.before:row);
     dom.$('#restore-confirm').checked=false;dom.$('#restore-error').hidden=true;
-    dom.$('#restore-submit').disabled=false;
-    dom.$('#restore-warning').textContent=operation==='remove'?'只移出所选备份，不改动当前游戏进度；保留副本可在下方重新加入。':operation==='undo'?'请先完全退出游戏。撤回前的当前进度也会完整保留；保存发生变化时需要重新预览。':'请先完全退出游戏。当前槽位会完整保留，再换成选中的备份；保存发生变化时需要重新预览。';
+    renderRestoreControls();
+    dom.$('#restore-warning').textContent=remove?'只移出所选备份，不改动当前游戏进度；保留副本可在下方重新加入。':`请先完全退出游戏再执行${undo?'撤回':'恢复'}。${undo?'撤回':'回档'}前会自动保留当前槽位原件。开启 Steam 云同步时，请在游戏内核对进度。`;
     dom.$('#close-restore').setAttribute('aria-label',{restore:'取消恢复',undo:'取消撤回',remove:'取消移出'}[operation]);
-    dom.$('#restore-directory').textContent='存档目录：'+(feature.backupState?.save_root||store.state.settings.save_root);
-    dom.$('#restore-phrase').textContent=`我确认${phrase} ${row.slot}，并已核对上方进度${operation==='remove'?'':'、完全退出游戏'}。`;
-    dom.$('#restore-submit').textContent={restore:'确认恢复',undo:'确认撤回',remove:'确认移出'}[operation];
-    dom.$('#restore-dialog').showModal();
+    const separator=root.includes('\\')?'\\':'/';
+    dom.$('#restore-directory').textContent=remove?'关联存档目录：'+root:`目标目录：${root.replace(/[\\/]+$/,'')}${separator}game${row.slot}`;
+    const integrity=dom.$('#restore-integrity');
+    integrity.hidden=!preview||remove;
+    integrity.textContent=undo?'✓ 撤回记录已核对':'✓ ZIP 完整性已校验';
+    const saved=feature.restoreTarget.summary?.saved;
+    dom.$('#restore-phrase').textContent=remove?`我确认${phrase} ${row.slot}，并已核对所选备份。`:`我已退出游戏，并核对槽位 ${row.slot}${hasSaveTime(saved)?`、保存时间（${dom.shortTime(saved)}）`:''}与进度差异，确认先保留原件再${undo?'撤回':'恢复'}。`;
+    dom.$('#restore-submit').textContent=remove?'确认移出':`确认${undo?'撤回':'恢复'}槽位 ${row.slot}（保留原件）`;
+    const dialog=dom.$('#restore-dialog');
+    if(!dialog.open)dialog.showModal();
+    dom.$('#restore-cancel').focus({preventScroll:true});
+    dom.$('#restore-dialog .restore-body').scrollTop=0;
   }
 
   function backupMetadataKey(record){return JSON.stringify([record.save_root,record.slot,record.id]);}
@@ -360,7 +487,7 @@ export function createBackups(modules) {
       }catch(error){if(feature.historyRepairTarget===target){dom.$('#history-repair-error').hidden=false;dom.$('#history-repair-error').textContent=error.message;}}
       finally{if(feature.historyRepairTarget===target)button.disabled=false;}
     });
-    dom.$('#backup-slot').addEventListener('change',()=>{feature.backupHistoryLimit=20;feature.renderBackups();});
+    dom.$('#backup-slot').addEventListener('change',()=>{checkRestoreScope();feature.backupHistoryLimit=20;feature.renderBackups();});
     for(const id of ['#backup-search','#backup-filter'])dom.$(id).addEventListener('input',()=>{feature.backupHistoryLimit=20;feature.renderBackups();});
     dom.$('#backup-more').addEventListener('click',()=>{feature.backupHistoryLimit+=20;feature.renderBackups();});
     dom.$('#backup-retained-more').addEventListener('click',()=>{feature.backupRetainedLimit+=20;feature.renderBackups();});
@@ -390,12 +517,19 @@ export function createBackups(modules) {
       try{if(!context)throw new Error('请等待存档历史连接后再导入');if(file.size>64*1048576)throw new Error('备份需要小于64 MiB');const response=await env.fetch('/api/backups/import',{method:'POST',headers:{'Content-Type':'application/zip','X-Companion-Token':api.token,'X-Companion-Backup-Context':context},body:file});const result=await response.json();if(!response.ok)throw new Error(result.error);modules.backupWorkflows.recordBackupReceipt('single-import',ticket,{results:[{...result,file:file.name,ok:true}],success_count:1,failure_count:0,restored:false},{file_name:file.name},!modules.backupWorkflows.backupFlowCurrent(ticket)||input.files[0]!==file);await modules.backupWorkflows.refreshBackupReceiptScope(ticket);dom.toast('导入完成；请选择对应槽位预览，尚未恢复游戏存档');}finally{if(input.files[0]===file)input.value='';}
     }));
     dom.$('#restore-repreview').addEventListener('click',()=>{const target=feature.restoreTarget;if(['restore','undo'].includes(target?.operation))modules.app.action(()=>openRestore(target,target.context,target.operation));});
-    dom.$('#close-restore').addEventListener('click',()=>{dom.$('#restore-dialog').close();feature.restoreTarget=null;feature.restorePreview++;});
+    const closeRestore=()=>{dom.$('#restore-dialog').close();feature.restoreTarget=null;feature.restorePreview++;};
+    dom.$('#close-restore').addEventListener('click',closeRestore);
+    dom.$('#restore-cancel').addEventListener('click',closeRestore);
     dom.$('#restore-dialog').addEventListener('cancel',()=>{feature.restoreTarget=null;feature.restorePreview++;});
+    dom.$('#restore-confirm').addEventListener('change',()=>{
+      checkRestoreScope();
+      renderRestoreControls();
+    });
     dom.$('#restore-form').addEventListener('submit',async event=>{
       event.preventDefault();if(!feature.restoreTarget)return;
-      const target=feature.restoreTarget,preview=feature.restorePreview,button=dom.$('#restore-submit');
-      if(button.disabled)return;
+      checkRestoreScope();
+      const target=feature.restoreTarget,preview=feature.restorePreview;
+      if(target.busy||target.stale)return;
       if(!dom.$('#restore-confirm').checked){dom.$('#restore-error').hidden=false;dom.$('#restore-error').textContent='请先勾选目标槽位确认';return;}
       const phrase={restore:'恢复槽位',undo:'撤回槽位',remove:'移出备份'}[target.operation];
       const submitted=modules.backupWorkflows.freezeBackupReceipt({action:target.operation,root:target.root,context:target.context,
@@ -403,7 +537,7 @@ export function createBackups(modules) {
         expected_current:target.expected_current,confirm:`${phrase} ${target.slot}`,label:target.label||'',summary:target.summary});
       const ticket=Object.freeze({...modules.backupWorkflows.backupFlowTicket(),context:submitted.context,root:submitted.root});
       const current=()=>feature.restoreTarget===target&&feature.restorePreview===preview&&modules.backupWorkflows.backupFlowCurrent(ticket);
-      button.disabled=true;dom.$('#restore-error').hidden=true;
+      target.busy=true;renderRestoreControls();dom.$('#restore-error').hidden=true;
       let result;
       try{
         result=await api.post('/api/backups',{action:submitted.action,slot:submitted.slot,id:submitted.id,
@@ -412,7 +546,10 @@ export function createBackups(modules) {
         const message=error.status?error.message+'。请求返回失败；请核对原目录与错误后重新预览。':error.message+'。结果尚未确认，请先返回原目录核对进度，不要直接重复操作。';
         modules.backupWorkflows.recordBackupReceipt(submitted.action,ticket,{ok:false,outcome:error.status?'failed':'unknown',
           results:[{...submitted,ok:false,error:message}],message},submitted,!current());
-        if(current()){dom.$('#restore-confirm').checked=false;dom.$('#restore-error').hidden=false;dom.$('#restore-error').textContent=message;button.disabled=false;}
+        if(current()){
+          target.busy=false;
+          lockRestore(submitted.action==='remove'?message+' 请返回列表重新选择备份。':message);
+        }
         return;
       }
       // Completion belongs to the immutable submission even after close/Esc/repreview/reconnect.

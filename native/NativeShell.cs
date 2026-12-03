@@ -53,11 +53,35 @@ namespace Denghuo.Native {
     }
     static class UI {
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd,int attribute,ref int value,int size);
-        public static void Chrome(Window window) { window.SourceInitialized+=delegate { try { IntPtr hwnd=new WindowInteropHelper(window).Handle; int dark=1,round=2; if(DwmSetWindowAttribute(hwnd,20,ref dark,4)!=0) DwmSetWindowAttribute(hwnd,19,ref dark,4); DwmSetWindowAttribute(hwnd,33,ref round,4); } catch(DllNotFoundException) {} catch(EntryPointNotFoundException) {} }; using(var stream=typeof(UI).Assembly.GetManifestResourceStream("Denghuo.Lamp.ico")) if(stream!=null) window.Icon=BitmapFrame.Create(stream,BitmapCreateOptions.None,BitmapCacheOption.OnLoad); }
-        public static Brush Background = Brush("#14191D"), Panel = Brush("#20282E"), Line = Brush("#344149"), Ink = Brush("#E7ECEF"), Muted = Brush("#A8B5BD"), Gold = Brush("#E9B36B"), Header = Brush("#14191D"), ChromeInk = Brush("#CDD6DC");
-        public static SolidColorBrush Brush(string value) { return (SolidColorBrush)new BrushConverter().ConvertFromString(value); }
+        static SolidColorBrush ThemeBrush(string key) { return (SolidColorBrush)Application.Current.FindResource(key); }
+        public static readonly SolidColorBrush Background=ThemeBrush("CanvasBrush"), Well=ThemeBrush("WellBrush"), Header=ThemeBrush("ChromeBrush"),
+            Panel=ThemeBrush("PanelBrush"), Elevated=ThemeBrush("ElevatedBrush"), Line=ThemeBrush("LineBrush"), Strong=ThemeBrush("StrongBrush"), Glow=ThemeBrush("GlowBrush"),
+            Ink=ThemeBrush("InkBrush"), Secondary=ThemeBrush("QuietBrush"), Muted=ThemeBrush("MutedBrush"), Gold=ThemeBrush("AccentBrush"), ChromeInk=Secondary,
+            Heal=ThemeBrush("HealBrush"), Buff=ThemeBrush("BuffBrush"), Danger=ThemeBrush("DangerBrush"), Curse=ThemeBrush("CurseBrush"),
+            Warn=ThemeBrush("WarnBrush"), Stale=ThemeBrush("StaleBrush"), Unknown=ThemeBrush("UnknownBrush"), Revealed=ThemeBrush("RevealedBrush");
+        static readonly FontFamily InterfaceFont=(FontFamily)Application.Current.FindResource("InterfaceFont");
+        public static readonly FontFamily NumericFont=(FontFamily)Application.Current.FindResource("NumericFont");
+        public static void Chrome(Window window) {
+            window.UseLayoutRounding=true;
+            window.SnapsToDevicePixels=true;
+            TextOptions.SetTextFormattingMode(window,TextFormattingMode.Display);
+            window.FontFamily=InterfaceFont;
+            window.SourceInitialized+=delegate {
+                try {
+                    IntPtr hwnd=new WindowInteropHelper(window).Handle;
+                    int dark=1,round=2;
+                    if(DwmSetWindowAttribute(hwnd,20,ref dark,4)!=0) DwmSetWindowAttribute(hwnd,19,ref dark,4);
+                    DwmSetWindowAttribute(hwnd,33,ref round,4);
+                    Color edge=Glow.Color;
+                    int border=edge.R | (edge.G<<8) | (edge.B<<16); // DWMWA_BORDER_COLOR takes a COLORREF.
+                    DwmSetWindowAttribute(hwnd,34,ref border,4);
+                } catch(DllNotFoundException) {} catch(EntryPointNotFoundException) {}
+            };
+            using(var stream=typeof(UI).Assembly.GetManifestResourceStream("Denghuo.Lamp.ico"))
+                if(stream!=null) window.Icon=BitmapFrame.Create(stream,BitmapCreateOptions.None,BitmapCacheOption.OnLoad);
+        }
         public static T Name<T>(T element, string name) where T : DependencyObject { AutomationProperties.SetName(element, name); return element; }
-        public static TextBlock Text(string text, double size = 12, Brush color = null) { return new TextBlock { Text = text, FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI, Microsoft YaHei"), FontSize = size, Foreground = color ?? Ink, TextWrapping = TextWrapping.Wrap, LineHeight = size * 1.45 }; }
+        public static TextBlock Text(string text, double size = 12, Brush color = null) { return new TextBlock { Text = text, FontFamily = InterfaceFont, FontSize = size, Foreground = color ?? Ink, TextWrapping = TextWrapping.Wrap, LineHeight = size * 1.45 }; }
         public static TextBox Edit(string name, int max = 1200) { return Name(new TextBox { MaxLength = max, HorizontalAlignment = HorizontalAlignment.Stretch }, name); }
         public static Button Button(string text, Action action, bool primary = false) { var b = Name(new Button { Content = text, HorizontalContentAlignment = HorizontalAlignment.Center, Margin = new Thickness(0,0,6,6) }, text); if (primary) { b.Background = Gold; b.Foreground = Background; } b.Click += delegate { action(); }; return b; }
         public static StackPanel Stack(params UIElement[] children) { var panel = new StackPanel(); foreach (var c in children) panel.Children.Add(c); return panel; }
@@ -90,8 +114,40 @@ namespace Denghuo.Native {
             return new Viewbox { Width = size, Height = size, Child = new Path { Data = Geometry.Parse(data), Stroke = color ?? (key == "lamp" ? Gold : Muted), StrokeThickness = 1.4, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round, Stretch = Stretch.Uniform, Width = 20, Height = 20 } };
         }
         public static ListBoxItem Row(string text, object tag) { return Name(new ListBoxItem { Content = Text(text), Tag = tag }, text); }
+        sealed class PixelSprite : FrameworkElement {
+            readonly BitmapSource bitmap;
+            Rect destination=Rect.Empty;
+            public PixelSprite(BitmapSource source) {
+                bitmap=source;
+                RenderOptions.SetBitmapScalingMode(this,BitmapScalingMode.NearestNeighbor);
+                Loaded+=delegate { LayoutUpdated+=UpdatePixels; UpdatePixels(this,EventArgs.Empty); };
+                Unloaded+=delegate { LayoutUpdated-=UpdatePixels; };
+            }
+            void UpdatePixels(object sender,EventArgs args) {
+                var source=PresentationSource.FromVisual(this);
+                if(source==null || source.CompositionTarget==null || !IsVisible || ActualWidth<=0 || ActualHeight<=0) return;
+                // Both the interface zoom and the HWND DPI affect a source pixel's footprint.
+                var toRoot=TransformToAncestor(source.RootVisual);
+                var toDevice=source.CompositionTarget.TransformToDevice;
+                Point begin=toDevice.Transform(toRoot.Transform(new Point()));
+                Point end=toDevice.Transform(toRoot.Transform(new Point(ActualWidth,ActualHeight)));
+                double left=Math.Ceiling(begin.X-.000001), top=Math.Ceiling(begin.Y-.000001);
+                double width=Math.Floor(end.X+.000001)-left, height=Math.Floor(end.Y+.000001)-top;
+                double multiple=Math.Floor(Math.Min(width/bitmap.PixelWidth,height/bitmap.PixelHeight));
+                Rect next=Rect.Empty;
+                if(multiple>=1) {
+                    double w=bitmap.PixelWidth*multiple,h=bitmap.PixelHeight*multiple;
+                    double sx=(end.X-begin.X)/ActualWidth,sy=(end.Y-begin.Y)/ActualHeight;
+                    next=new Rect((left+Math.Floor((width-w)/2)-begin.X)/sx,(top+Math.Floor((height-h)/2)-begin.Y)/sy,w/sx,h/sy);
+                }
+                if(next!=destination) { destination=next; InvalidateVisual(); }
+            }
+            protected override void OnRender(DrawingContext context) {
+                if(!destination.IsEmpty) context.DrawImage(bitmap,destination);
+            }
+        }
         static readonly Dictionary<string,BitmapSource> artworkCache = new Dictionary<string,BitmapSource>();
-        public static FrameworkElement Artwork(Dictionary<string,object> data, double size = 34) {
+        public static FrameworkElement Artwork(Dictionary<string,object> data, double size = 28, bool cursed=false, long upgrade=0) {
             string encoded=Data.Text(data,"png",""), key=Data.Text(data,"sha256","");
             if(encoded.Length==0 || encoded.Length>12000 || key.Length!=64) return new Border { Width=0 };
             BitmapSource bitmap;
@@ -99,13 +155,32 @@ namespace Denghuo.Native {
                 try { byte[] bytes=Convert.FromBase64String(encoded); var image=new BitmapImage(); using(var stream=new System.IO.MemoryStream(bytes)) { image.BeginInit(); image.CacheOption=BitmapCacheOption.OnLoad; image.StreamSource=stream; image.EndInit(); } if(image.PixelWidth>256 || image.PixelHeight>256) return new Border { Width=0 }; image.Freeze(); bitmap=image; artworkCache[key]=bitmap; }
                 catch(FormatException) { return new Border { Width=0 }; } catch(System.IO.IOException) { return new Border { Width=0 }; } catch(NotSupportedException) { return new Border { Width=0 }; }
             }
-            double scale=size/Math.Max(bitmap.PixelWidth,bitmap.PixelHeight);
-            var picture=new Image { Source=bitmap, Width=bitmap.PixelWidth*scale, Height=bitmap.PixelHeight*scale, Stretch=Stretch.Uniform, HorizontalAlignment=HorizontalAlignment.Center, VerticalAlignment=VerticalAlignment.Center };
-            RenderOptions.SetBitmapScalingMode(picture,BitmapScalingMode.NearestNeighbor);
-            return Name(new Border { Width=size+4, Height=size+4, Background=Brushes.Transparent, CornerRadius=new CornerRadius(4), Margin=new Thickness(0,0,8,0), Child=picture, ToolTip=Data.Text(data,"alt","")+"\n"+Data.Text(data,"caption","") },Data.Text(data,"alt","游戏图像"));
+            double needed=Math.Max(size,Math.Max(bitmap.PixelWidth,bitmap.PixelHeight)+4);
+            double side=needed<=28 ? 28 : needed<=40 ? 40 : Math.Max(64,needed);
+            var layers=new Grid { Width=side,Height=side,VerticalAlignment=VerticalAlignment.Center,Margin=new Thickness(0,0,7,0) };
+            layers.Children.Add(new Border { Background=Well, BorderBrush=cursed ? Curse : Line, BorderThickness=new Thickness(1),
+                CornerRadius=new CornerRadius(5), Padding=new Thickness(1), Child=new PixelSprite(bitmap) });
+            if(upgrade>0) {
+                var label=Text("+"+upgrade,9,Buff); label.FontFamily=NumericFont; label.FontWeight=FontWeights.Bold;
+                layers.Children.Add(new Border { Child=label, Background=Header, BorderBrush=Buff, BorderThickness=new Thickness(1),
+                    CornerRadius=new CornerRadius(2), Padding=new Thickness(2,0,2,0), HorizontalAlignment=HorizontalAlignment.Right,
+                    VerticalAlignment=VerticalAlignment.Top, Margin=new Thickness(0,-2,-2,0) });
+            }
+            layers.ToolTip=Data.Text(data,"alt","")+"\n"+Data.Text(data,"caption","");
+            return Name(layers,Data.Text(data,"alt","游戏图像"));
         }
-        public static FrameworkElement ImageRow(string title, Dictionary<string,object> data, bool heading = false) {
-            var row=new DockPanel { LastChildFill=true }; var picture=Artwork(data,heading ? 24 : 20); DockPanel.SetDock(picture,Dock.Left); row.Children.Add(picture); var words=Stack(Text(title,heading ? 14 : 12)); words.VerticalAlignment=VerticalAlignment.Center;
+        public static FrameworkElement ImageRow(string title, Dictionary<string,object> data, bool heading = false, bool item=false) {
+            // Older workspace payloads carry the public display level and curse state in the item caption.
+            int quantity=item ? title.IndexOf(" ×",StringComparison.Ordinal) : -1;
+            long upgrade=0;
+            bool cursed=false;
+            if(quantity>0) {
+                int plus=title.LastIndexOf(" +",quantity,StringComparison.Ordinal);
+                if(plus>=0) Int64.TryParse(title.Substring(plus+2,quantity-plus-2),NumberStyles.None,CultureInfo.InvariantCulture,out upgrade);
+                string caption=title.Split('\n')[0];
+                cursed=caption.Contains(" · 有诅咒") || caption.EndsWith(" · 诅咒",StringComparison.Ordinal);
+            }
+            var row=new DockPanel { LastChildFill=true }; var picture=Artwork(data,heading ? 40 : 28,cursed,upgrade); DockPanel.SetDock(picture,Dock.Left); row.Children.Add(picture); var words=Stack(Text(title,heading ? 14 : 12)); words.VerticalAlignment=VerticalAlignment.Center;
             if(heading) ((TextBlock)words.Children[0]).FontWeight=FontWeights.SemiBold;
             row.Children.Add(words); return row;
         }
@@ -116,10 +191,10 @@ namespace Denghuo.Native {
             var picture=Artwork(artwork,20); DockPanel.SetDock(picture,Dock.Left); row.Children.Add(picture);
             var title=Text(name,12); title.VerticalAlignment=VerticalAlignment.Center; row.Children.Add(title); return row;
         }
-        public static Border Card(UIElement body, bool highlighted = false) { return new Border { Child=body, Background=highlighted ? Brush("#332A20") : Panel, BorderBrush=Line, BorderThickness=new Thickness(1), CornerRadius=new CornerRadius(5), Padding=new Thickness(10), Margin=new Thickness(0,0,0,8) }; }
-        public static void IllustratedArticle(StackPanel body,string text,Dictionary<string,object> artwork) {
+        public static Border Card(UIElement body, bool highlighted = false) { return new Border { Child=body, Background=highlighted ? Elevated : Panel, BorderBrush=highlighted ? Glow : Line, BorderThickness=new Thickness(1), CornerRadius=new CornerRadius(6), Padding=new Thickness(8), Margin=new Thickness(0,0,0,6) }; }
+        public static void IllustratedArticle(StackPanel body,string text,Dictionary<string,object> artwork,bool item=false) {
             if(artwork.Count==0) { Article(body,text); return; }
-            int split=text.IndexOf('\n'); string title=split<0 ? text : text.Substring(0,split); Article(body,split<0 ? "" : text.Substring(split+1)); var heading=ImageRow(title,artwork,true); heading.Margin=new Thickness(0,0,0,12); body.Children.Insert(0,heading);
+            int split=text.IndexOf('\n'); string title=split<0 ? text : text.Substring(0,split); Article(body,split<0 ? "" : text.Substring(split+1)); var heading=ImageRow(title,artwork,true,item); heading.Margin=new Thickness(0,0,0,12); body.Children.Insert(0,heading);
         }
         public static void Article(StackPanel body, string text) {
             body.Children.Clear();
@@ -168,7 +243,7 @@ namespace Denghuo.Native {
             InterfaceScale=manager!=null ? manager.InterfaceScale : parent!=null ? parent.InterfaceScale : 1;
             Title = "灯火 · " + title; UI.Name(this,Title); MaxWidth = SystemParameters.WorkArea.Width; MaxHeight = SystemParameters.WorkArea.Height;
             MinWidth = Math.Min(320*InterfaceScale,MaxWidth); MinHeight = Math.Min(240*InterfaceScale,MaxHeight); Width = Math.Min(width*InterfaceScale,MaxWidth); Height = Math.Min(height*InterfaceScale,MaxHeight);
-            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.CanResizeWithGrip; Background = UI.Background; Foreground = UI.Ink; FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI, Microsoft YaHei"); FontSize = 13;
+            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.CanResizeWithGrip; Background = UI.Background; Foreground = UI.Ink; FontSize = 13;
             WindowStartupLocation = owner != null && owner.IsVisible ? WindowStartupLocation.CenterOwner : WindowStartupLocation.CenterScreen; if (owner != null && owner.IsVisible) Owner = owner;
             var grid = new Grid { Margin = new Thickness(20), LayoutTransform = new ScaleTransform(InterfaceScale,InterfaceScale) }; grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); grid.RowDefinitions.Add(new RowDefinition()); grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             var header = new DockPanel { Margin = new Thickness(0,0,0,16) }; var close = UI.Button("×", delegate { Close(); }); close.ToolTip = "关闭并返回"; DockPanel.SetDock(close,Dock.Right); header.Children.Add(close); header.Children.Add(UI.Text(title,18)); header.MouseLeftButtonDown += delegate(object s,MouseButtonEventArgs e) { if (e.OriginalSource is TextBlock) DragMove(); };
@@ -184,7 +259,16 @@ namespace Denghuo.Native {
         readonly Helper Host;
         readonly Grid root = new Grid(), frame = new Grid(), workspace = new Grid();
         readonly ContentControl content = new ContentControl();
-        readonly TextBlock heading = UI.Text("提示",16), source = UI.Text("等待游戏保存",12,UI.Muted), sourceBrief = UI.Text("等待存档",10,UI.Muted), protection = UI.Text("等待备份",10,UI.Muted), life = UI.Text("",12,UI.Muted), statistics = UI.Text("",12,UI.Muted);
+        readonly TextBlock heading = UI.Text("提示",16), source = UI.Text("等待游戏保存",12,UI.Secondary), sourceBrief = UI.Text("等待保存",11,UI.Stale), protection = UI.Text("等待备份",11,UI.Muted);
+        readonly TextBlock slotFloor=UI.Text("槽位自动",11,UI.Secondary), handleFloor=UI.Text("—",11,UI.Secondary);
+        readonly TextBlock previewIdentity=UI.Text("槽位自动",12), previewHealth=UI.Text("等待保存",11,UI.Secondary), previewTip=UI.Text("",12);
+        readonly FrameworkElement handleLamp=UI.Icon("lamp",26);
+        readonly Ellipse dangerLamp=new Ellipse { Width=6,Height=6,Fill=UI.Danger,Visibility=Visibility.Hidden };
+        readonly Path staleClock=new Path { Data=Geometry.Parse("M 6,1 A 5,5 0 1 1 5.99,1 M 6,3 L 6,6 L 8.5,7.5"), Stroke=UI.Stale, StrokeThickness=1.25,Width=12,Height=12 };
+        readonly Border backupPulse=new Border { Background=UI.Heal,Width=17,Height=3,CornerRadius=new CornerRadius(2),Opacity=0 };
+        readonly Path shield=new Path { Data=Geometry.Parse("M 7,1 L 12,3 L 12,7 Q 12,10 7,13 Q 2,10 2,7 L 2,3 Z"), Width=14,Height=14,StrokeThickness=1.4,Stroke=UI.Muted,VerticalAlignment=VerticalAlignment.Center };
+        readonly ToolTip handlePreview=new ToolTip { Focusable=false,IsHitTestVisible=false,Placement=PlacementMode.Left,MaxWidth=260,Padding=new Thickness(10,7,10,7) };
+        string backupOwner, backupStamp;
         readonly StackPanel summary = new StackPanel(), overview = new StackPanel(), floorBody = new StackPanel();
         readonly TextBlock snapshotNotes = UI.Text("",12,UI.Muted);
         readonly Expander sourceDetails;
@@ -241,14 +325,15 @@ namespace Denghuo.Native {
         public void FitContent() { QueueBriefFit(); }
         public ManagerForm(Helper host) {
             UI.Chrome(this);
-            Host = host; Title = "灯火 · 随行"; UI.Name(this,Title); Width = 310; Height = 240; MinWidth = 280; MinHeight = MinimumBriefHeight; MaxWidth = MaxHeight = 2400; Background = UI.Background; Foreground = UI.Ink; FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI, Microsoft YaHei"); FontSize = 13;
-            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.CanResize; ShowActivated = false; UseLayoutRounding = true; SnapsToDevicePixels = true;
+            Host = host; Title = "灯火 · 随行"; UI.Name(this,Title); Width = 310; Height = 240; MinWidth = 280; MinHeight = MinimumBriefHeight; MaxWidth = MaxHeight = 2400; Background = UI.Background; Foreground = UI.Ink; FontSize = 13;
+            WindowStyle = WindowStyle.None; ResizeMode = ResizeMode.CanResize; ShowActivated = false;
             Left = SystemParameters.WorkArea.Right-Width-16; Top = SystemParameters.WorkArea.Top+40;
             frame.RowDefinitions.Add(new RowDefinition { Height = new GridLength(28) }); frame.RowDefinitions.Add(new RowDefinition()); frame.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             var chrome = new Grid { Background = UI.Header }; chrome.ColumnDefinitions.Add(new ColumnDefinition()); chrome.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var brand = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8,0,0,0) };
             var lamp=UI.Icon("lamp",17,UI.Gold); lamp.Margin=new Thickness(2,0,5,0); brand.Children.Add(lamp);
-            var brandText = UI.Text("灯火",12,UI.ChromeInk); brandText.FontWeight = FontWeights.SemiBold; brandText.Margin = new Thickness(3,0,0,0); brandText.VerticalAlignment=VerticalAlignment.Center; brand.Children.Add(brandText); chrome.Children.Add(brand);
+            var brandText = UI.Text("灯火",12,UI.Ink); brandText.FontWeight = FontWeights.SemiBold; brandText.Margin = new Thickness(3,0,0,0); brandText.VerticalAlignment=VerticalAlignment.Center; brand.Children.Add(brandText);
+            brand.Children.Add(new Border { Child=slotFloor, Background=UI.Elevated, BorderBrush=UI.Line, BorderThickness=new Thickness(1), CornerRadius=new CornerRadius(9), Padding=new Thickness(6,0,6,0),Margin=new Thickness(6,0,0,0) }); chrome.Children.Add(brand);
             chrome.MouseLeftButtonDown += delegate(object s,MouseButtonEventArgs e) { if (!Host.Frozen && !UI.InButton(e.OriginalSource as DependencyObject)) { DragMove(); defaultPlacement=false; SaveLayout(); } };
             var tools = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0,0,6,0) };
 
@@ -259,7 +344,7 @@ namespace Denghuo.Native {
             Grid.SetColumn(tools,1); chrome.Children.Add(tools); frame.Children.Add(chrome);
             workspace.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); workspace.RowDefinitions.Add(new RowDefinition()); Grid.SetRow(workspace,1);
             var tabs = new UniformGrid { Columns = 4, Margin = new Thickness(6,0,6,0) };
-            foreach (string[] pair in new[] {new[]{"overview","本层"},new[]{"lookup","图鉴"},new[]{"inventory","背包"},new[]{"backups","存档"}}) {
+            foreach (string[] pair in new[] {new[]{"overview","本局"},new[]{"lookup","图鉴"},new[]{"inventory","背包"},new[]{"backups","存档"}}) {
                 string key = pair[0]; var icon = UI.Icon(key=="overview" ? "floor" : key,12); icon.VerticalAlignment = VerticalAlignment.Center; icon.Margin = new Thickness(0,0,4,0); navigationGlyphs.Add(icon); var name = UI.Text(pair[1],12,UI.Muted); name.VerticalAlignment = VerticalAlignment.Center;
                 var inside = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center }; inside.Children.Add(icon); inside.Children.Add(name);
                 var button = UI.Button("",delegate { OpenPage(key); }); button.Content = inside; button.Padding = new Thickness(1,5,1,5); button.Margin = new Thickness(1,0,1,0); button.Background = Brushes.Transparent; button.ToolTip = pair[1]; UI.Name(button,pair[1]); tabs.Children.Add(button); navigation[key] = button; navigationLabels[key] = name;
@@ -267,7 +352,9 @@ namespace Denghuo.Native {
             workspace.Children.Add(new Border { BorderBrush = UI.Line, BorderThickness = new Thickness(0,0,0,1), Child = tabs });
             var area = new Grid { Margin = new Thickness(10,6,8,2) }; area.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); area.RowDefinitions.Add(new RowDefinition()); heading.FontWeight = FontWeights.SemiBold; heading.Margin = new Thickness(0,0,0,8); area.Children.Add(heading); Grid.SetRow(content,1); area.Children.Add(content); Grid.SetRow(area,1); workspace.Children.Add(area); frame.Children.Add(workspace);
             var footer = new StackPanel { Margin = new Thickness(10,0,18,2) };
-            var stamp = new DockPanel(); DockPanel.SetDock(protection,Dock.Right); protection.Margin=new Thickness(10,0,0,0); stamp.Children.Add(protection); stamp.Children.Add(sourceBrief);
+            var stamp = new DockPanel(); var backupStatus=new StackPanel { Orientation=Orientation.Horizontal,Margin=new Thickness(6,0,0,0) };
+            backupStatus.Children.Add(shield); protection.Margin=new Thickness(3,0,0,0); backupStatus.Children.Add(protection);
+            DockPanel.SetDock(backupStatus,Dock.Right); stamp.Children.Add(backupStatus); stamp.Children.Add(sourceBrief);
             sourceDetails=UI.Section("存档详情",UI.Stack(source,snapshotNotes,UI.Buttons(UI.Button("刷新",delegate { Host.Send("refresh"); }),UI.Button("存档历史",delegate { OpenPage("backups"); }),UI.Button("角色条件",delegate { OpenPage("character"); }))),false); sourceDetails.Header=stamp; sourceDetails.Margin=new Thickness(0); footer.Children.Add(sourceDetails);
             sourceDetails.Expanded+=delegate { QueueBriefFit(); }; sourceDetails.Collapsed+=delegate { QueueBriefFit(); };
             Status.Margin = new Thickness(0,3,0,0); Status.Visibility = Visibility.Collapsed; footer.Children.Add(Status); footerScroll = UI.Scroll(footer); footerScroll.MaxHeight = 170; Grid.SetRow(footerScroll,2); frame.Children.Add(footerScroll);
@@ -275,11 +362,22 @@ namespace Denghuo.Native {
             var grip = UI.Name(new Thumb { Width = 18, Height = 18, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Bottom, Cursor = Cursors.SizeNWSE, ToolTip = "拖动调整窗口大小" }, "调整窗口大小");
             var gripArea = new FrameworkElementFactory(typeof(Border)); gripArea.SetValue(Border.BackgroundProperty,Brushes.Transparent); var gripVisual = new FrameworkElementFactory(typeof(Path)); gripVisual.SetValue(Path.DataProperty,Geometry.Parse("M 6,16 L 16,6 M 11,16 L 16,11")); gripVisual.SetValue(Path.StrokeProperty,UI.Muted); gripVisual.SetValue(Path.StrokeThicknessProperty,1.0); gripArea.AppendChild(gripVisual); grip.Template = new ControlTemplate(typeof(Thumb)) { VisualTree = gripArea };
             grip.DragDelta += delegate(object sender,DragDeltaEventArgs e) { if (Host.Frozen) return; if(Brief) briefAuto=false; else readerAuto=false; Width = Math.Max(MinWidth,Math.Min(MaxWidth,Width+e.HorizontalChange)); Height = Math.Max(MinHeight,Math.Min(MaxHeight,Height+e.VerticalChange)); }; grip.DragCompleted += delegate { ClampBounds(); SaveLayout(); }; Grid.SetRow(grip,2); frame.Children.Add(grip);
-            summary.Focusable=true; overview.Children.Add(floorBody); overview.Children.Add(summary);
+            summary.Focusable=true; overview.Children.Add(summary); overview.Children.Add(floorBody);
 
             pages["overview"] = UI.Scroll(overview); pages["floor"] = pages["overview"];
             foreach (string page in new[]{"inventory","equipment","alchemy","character","map","backups"}) { var pane = new TaskPane(Host,page); tasks[page] = pane; pages[page] = pane; }
-            handle = UI.Button("",delegate { Expand(); Activate(); }); handle.Content = UI.Stack(UI.Icon("lamp",19),UI.Text("›",15,UI.Gold)); handle.ToolTip = "展开灯火 · 拖动可移动"; UI.Name(handle,"展开灯火助手"); handle.Margin = new Thickness(0); handle.Padding = new Thickness(7,10,7,8); handle.Background = UI.Panel; handle.Visibility = Visibility.Collapsed;
+            var indicator=new Grid { Height=12 }; indicator.Children.Add(dangerLamp); indicator.Children.Add(staleClock);
+            staleClock.HorizontalAlignment=HorizontalAlignment.Center; handleLamp.Opacity=.45;
+            handleFloor.FontFamily=UI.NumericFont; handleFloor.FontWeight=FontWeights.SemiBold; handleFloor.TextAlignment=TextAlignment.Center;
+            var expandMark=UI.Text("‹",13,UI.Gold); expandMark.TextAlignment=TextAlignment.Center;
+            handle=UI.Button("",delegate { Expand(); Activate(); });
+            handle.Content=UI.Stack(indicator,handleLamp,handleFloor,expandMark,backupPulse);
+            handle.Margin=new Thickness(0); handle.Padding=new Thickness(2); handle.Background=UI.Header;
+            handle.BorderThickness=new Thickness(1); handle.BorderBrush=UI.Glow; handle.Visibility=Visibility.Collapsed;
+            previewIdentity.FontWeight=FontWeights.SemiBold; previewTip.Margin=new Thickness(0,4,0,0);
+            handlePreview.Content=UI.Stack(previewIdentity,previewHealth,previewTip);
+            handle.ToolTip=handlePreview; ToolTipService.SetInitialShowDelay(handle,250); ToolTipService.SetShowDuration(handle,15000);
+            UI.Name(handle,"展开灯火助手");
             handle.PreviewMouseLeftButtonDown += delegate { dragStart = PointToScreen(Mouse.GetPosition(this)); dragLocation = new Point(Left,Top); handleDragged = false; handle.CaptureMouse(); };
             handle.PreviewMouseMove += delegate { if (Mouse.LeftButton != MouseButtonState.Pressed || !handle.IsMouseCaptured) return; Point p = PointToScreen(Mouse.GetPosition(this)); double scale = SystemDpi/96; if ((p-dragStart).Length > 6) { handleDragged = true; Left = dragLocation.X+(p.X-dragStart.X)/scale; Top = dragLocation.Y+(p.Y-dragStart.Y)/scale; } };
             handle.PreviewMouseLeftButtonUp += delegate(object s,MouseButtonEventArgs e) { handle.ReleaseMouseCapture(); if (handleDragged) { defaultPlacement=false; expandedBounds.X = Left; expandedBounds.Y = Top; ClampBounds(); SaveLayout(); } else { Expand(); Activate(); } e.Handled = true; };
@@ -312,11 +410,10 @@ namespace Denghuo.Native {
         } else pages[page] = pane; }
         public void OpenPage(string page) { if (Host.Frozen) return; if (page == "lookup") Host.Send("show_lookup","preserve_view",true); else if (page == "settings") Host.Send("show_settings"); else if (page == "plans") Host.Send("choose_plan","surface","lookup"); else if (page != "overview" && page != "floor") Host.Send("game_page","page",page); ShowPage(page); }
         public void ShowPage(string page) {
-            if(page=="floor") page="overview";
             if(!pages.ContainsKey(page)) return;
             bool changed=Page!=page; if(Page=="inventory" && page!="inventory") Host.Send("leave_inventory");
             if(changed && !changingLayout) RememberGeometry();
-            Page=page; content.Content=pages[page];
+            Page=page; summary.Visibility=page=="floor" ? Visibility.Collapsed : Visibility.Visible; content.Content=pages[page];
             if(changed && !changingLayout) {
                 changingLayout=true;
                 if(Collapsed) { expandedBounds.Width=Brief ? briefWidth : readerWidth; expandedBounds.Height=Brief ? briefHeight : readerHeight; }
@@ -336,7 +433,13 @@ namespace Denghuo.Native {
         }
         void OpenPanel() {
             if(Host.Frozen) return;
-            string page=Page=="lookup" ? "library" : Page=="overview" || Page=="floor" || Page=="map" ? "scouting" : Page=="equipment" || Page=="character" || Page=="plans" ? "workspace" : Page;
+            string page=Page;
+            switch(Page) {
+                case "floor": case "map": page="scouting"; break;
+                case "equipment": page="inventory"; break;
+                case "lookup": page="library"; break;
+                case "character": case "plans": page="workspace"; break;
+            }
             Host.Send("panel","page",page);
         }
         void ShowMore() {
@@ -344,7 +447,7 @@ namespace Denghuo.Native {
             compatible.ToolTip="关闭游戏内全屏后开启；再次点击恢复窗口。";
             UI.Menu(more,UI.Item("炼金计划",delegate { OpenPage("alchemy"); }),UI.Item("我的方案",delegate { OpenPage("plans"); }),UI.Item("继续编辑草稿…",delegate { Host.Send("list_drafts"); }),
                 new Separator(),UI.Item("立即备份已保存进度",delegate { Host.Send("capture"); }),UI.Item("刷新存档",delegate { Host.Send("refresh"); }),UI.Item("存档历史",delegate { OpenPage("backups"); }),
-                new Separator(),compatible,UI.Item("界面大小 · "+textScale+"%",ChooseScale),UI.Item((Brief ? briefAuto : readerAuto) ? "已按内容调整高度" : "高度适应内容",delegate { if(Brief) briefAuto=true; else readerAuto=true; QueueBriefFit(); SaveLayout(); },!(Brief ? briefAuto : readerAuto)),UI.Item("恢复默认大小与位置",ResetLayout),UI.Item("设置",delegate { OpenPage("settings"); }),UI.Item("完整面板",delegate { Host.Send("panel","page","overview"); }),
+                new Separator(),compatible,UI.Item("界面大小 · "+textScale+"%",ChooseScale),UI.Item((Brief ? briefAuto : readerAuto) ? "已按内容调整高度" : "高度适应内容",delegate { if(Brief) briefAuto=true; else readerAuto=true; QueueBriefFit(); SaveLayout(); },!(Brief ? briefAuto : readerAuto)),UI.Item("恢复默认大小与位置",ResetLayout),UI.Item("设置",delegate { OpenPage("settings"); }),UI.Item("完整面板",OpenPanel),
                 UI.Item(Data.Text(updateState,"state","")=="available" ? "更新灯火 · "+Data.Text(updateState,"latest_version","") : "软件更新",ShowUpdates),
                 new Separator(),UI.Item("退出灯火",delegate { Host.Send("exit"); }));
         }
@@ -388,7 +491,7 @@ namespace Denghuo.Native {
             bool available=status=="available" || status=="ready";
             more.ToolTip=available ? "有新版 · 更多操作" : "方案、备份、窗口与设置";
             UI.Name(more,available ? "更多操作 · 有新版" : "更多操作");
-            more.Content=UI.Icon("more",18,available ? UI.Brush("#EDC486") : UI.ChromeInk);
+            more.Content=UI.Icon("more",18,available ? UI.Gold : UI.ChromeInk);
             if(updateDialog==null) return;
             string progress=status=="downloading" ? " "+Data.Number(value,"progress")+"%" : "";
             updateMessage.Text="灯火 "+Data.Text(value,"current_version","")+"\n"+Data.Text(value,"message","")+progress;
@@ -407,7 +510,8 @@ namespace Denghuo.Native {
         void ClampBounds() { var scale = SystemDpi/96; var area = Forms.Screen.FromRectangle(new System.Drawing.Rectangle((int)(Left*scale),(int)(Top*scale),(int)(Width*scale),(int)(Height*scale))).WorkingArea; double x=area.Left/scale,y=area.Top/scale,w=area.Width/scale,h=area.Height/scale;
             if(!Collapsed) { double zoom=textScale/100.0; MinWidth=Math.Min(280*zoom,w); MinHeight=Math.Min((Brief ? MinimumBriefHeight : 180)*zoom,h); }
             Width = Math.Min(Width,w); Height = Math.Min(Height,h); Left = Math.Max(x,Math.Min(Left,x+w-Width)); Top = Math.Max(y,Math.Min(Top,y+h-Height)); }
-        public void Collapse() { if (Collapsed) return; RememberGeometry(); changingLayout = true; if (WindowState != WindowState.Normal) WindowState = WindowState.Normal; expandedBounds = new Rect(Left,Top,Width,Height); Collapsed = true; frame.Visibility = Visibility.Collapsed; MinWidth = MinHeight = 0; ResizeMode = ResizeMode.NoResize; Width = 36; Height = 68; handle.Visibility = Visibility.Visible; ClampBounds(); changingLayout = false; SaveLayout(); Host.VisibilityAll(); }
+        void SizeHandle() { Width=42*InterfaceScale; Height=88*InterfaceScale; ClampBounds(); }
+        public void Collapse() { if (Collapsed) return; RememberGeometry(); changingLayout = true; if (WindowState != WindowState.Normal) WindowState = WindowState.Normal; expandedBounds = new Rect(Left,Top,Width,Height); Collapsed = true; frame.Visibility = Visibility.Collapsed; MinWidth = MinHeight = 0; ResizeMode = ResizeMode.NoResize; handle.Visibility = Visibility.Visible; SizeHandle(); changingLayout = false; SaveLayout(); Host.VisibilityAll(); }
         static UIElement DisclosureTarget(UIElement target) {
             var section=target as Expander; if(section==null) return target;
             section.ApplyTemplate(); return section.Template.FindName("title",section) as UIElement ?? section;
@@ -449,10 +553,14 @@ namespace Denghuo.Native {
             RememberGeometry(); double ratio=(double)value/textScale;
             changingLayout=true;
             readerWidth*=ratio; readerHeight*=ratio; briefWidth*=ratio; briefHeight*=ratio;
-            textScale=value; frame.LayoutTransform=new ScaleTransform(value/100.0,value/100.0);
-            if(Collapsed) { expandedBounds.Width=Brief ? briefWidth : readerWidth; expandedBounds.Height=Brief ? briefHeight : readerHeight; }
+            textScale=value; ScaleInterface();
+            if(Collapsed) { expandedBounds.Width=Brief ? briefWidth : readerWidth; expandedBounds.Height=Brief ? briefHeight : readerHeight; SizeHandle(); }
             else { UsePageSize(); ClampBounds(); RememberGeometry(); expandedBounds=new Rect(Left,Top,Width,Height); }
             changingLayout=false; QueueBriefFit(); SaveLayout();
+        }
+        void ScaleInterface() {
+            var transform=new ScaleTransform(InterfaceScale,InterfaceScale);
+            root.LayoutTransform=transform; handlePreview.LayoutTransform=transform;
         }
         double ReaderContentHeight(FrameworkElement pane,double width) {
             // A constrained ScrollViewer reports its viewport as DesiredSize. Measure
@@ -499,7 +607,7 @@ namespace Denghuo.Native {
         }
         public void Expand() {
             if(!Collapsed) return;
-            changingLayout=true; Collapsed=false; handle.Visibility=Visibility.Collapsed; ResizeMode=ResizeMode.CanResize;
+            changingLayout=true; Collapsed=false; handlePreview.IsOpen=false; handle.Visibility=Visibility.Collapsed; ResizeMode=ResizeMode.CanResize;
             Left=expandedBounds.X; Top=expandedBounds.Y; UsePageSize(); frame.Visibility=Visibility.Visible; ClampBounds();
             changingLayout=false; SaveLayout(); QueueBriefFit(); Host.VisibilityAll();
             Dispatcher.BeginInvoke(new Action(delegate { var focus=workFocus as UIElement; if(focus!=null && focus.IsVisible && focus.IsEnabled) focus.Focus(); }));
@@ -522,9 +630,9 @@ namespace Denghuo.Native {
             readerWidth=Math.Max(280,Data.Number(d,"width")); readerHeight=Math.Max(180,Data.Number(d,"height")); readerAuto=Data.Flag(d,"reader_auto");
             briefWidth=Math.Max(280,Data.Number(d,"brief_width")); briefHeight=Math.Max(MinimumBriefHeight,Data.Number(d,"brief_height"));
             briefAuto=Data.Flag(d,"brief_auto"); textScale=d.ContainsKey("text_scale") ? (int)Data.Number(d,"text_scale") : 100;
-            frame.LayoutTransform=new ScaleTransform(textScale/100.0,textScale/100.0);
+            ScaleInterface();
             string restoredPage=Data.Text(d,"page","overview");
-            if(restoredPage=="floor") { briefWidth=readerWidth; briefHeight=readerHeight; briefAuto=false; restoredPage="overview"; }
+            if(restoredPage=="floor" && !d.ContainsKey("brief_width")) { briefWidth=readerWidth; briefHeight=readerHeight; briefAuto=false; }
             ShowPage(restoredPage); UsePageSize();
             defaultPlacement=Data.Flag(d,"follow_default");
             if(d.ContainsKey("x") && d["x"]!=null) { Left=Data.Number(d,"x"); Top=Data.Number(d,"y"); }
@@ -608,15 +716,17 @@ namespace Denghuo.Native {
                 }
                 bool floorItem=identity.StartsWith("/hidden/") && id.StartsWith("item-floor-");
                 if(floorItem) {
-                    var button=UI.Button("数值 ›",delegate { Host.Send("floor_item_reference","id",id,"token",floorToken); }); button.Tag="floor-reference"; floorControls[identity+"|reference"]=button;
+                    var button=UI.Button("查看物品数值",delegate { Host.Send("floor_item_reference","id",id,"token",floorToken); });
+                    UI.Name(button,"查看物品数值 · "+Data.Text(row,"text","")); button.HorizontalAlignment=HorizontalAlignment.Left;
+                    body.Children.Add(button); floorControls[identity+"|reference"]=button;
                 }
                 FloorNodes(body,children,identity);
                 if(body.Children.Count>0) {
                     bool expanded; if(!floorExpanded.TryGetValue(identity,out expanded)) expanded=Data.Flag(row,"expanded");
                     var section=UI.Section(Data.Text(row,"text",""),body,expanded); floorControls[identity+"|header"]=section;
-                    if(Data.Object(row,"artwork").Count>0) section.Header=UI.ImageRow(Data.Text(row,"text",""),Data.Object(row,"artwork"));
+                    if(Data.Object(row,"artwork").Count>0) section.Header=UI.ImageRow(Data.Text(row,"text",""),Data.Object(row,"artwork"),false,floorItem);
                     section.Expanded+=delegate { floorExpanded[identity]=true; }; section.Collapsed+=delegate { floorExpanded[identity]=false; };
-                    if(floorItem) { var line=new Grid(); line.ColumnDefinitions.Add(new ColumnDefinition()); line.ColumnDefinitions.Add(new ColumnDefinition { Width=GridLength.Auto }); line.Children.Add(section); var button=(Button)floorControls[identity+"|reference"]; button.FontSize=11; button.Padding=new Thickness(5,3,5,3); button.MinHeight=25; button.Margin=new Thickness(3,4,0,0); button.VerticalAlignment=VerticalAlignment.Top; button.Background=Brushes.Transparent; button.Foreground=UI.Gold; UI.Name(button,"查看物品数值 · "+Data.Text(row,"text","")); Grid.SetColumn(button,1); line.Children.Add(button); parent.Children.Add(new Border { Child=line, Background=UI.Panel, BorderBrush=UI.Gold, BorderThickness=new Thickness(Data.Flag(row,"caution") ? 2 : 0,0,0,0), CornerRadius=new CornerRadius(4), Padding=new Thickness(6,2,3,2), Margin=new Thickness(0,3,0,4) }); }
+                    if(floorItem) { section.Margin=new Thickness(0); parent.Children.Add(UI.Card(section)); }
                     else parent.Children.Add(section);
                 } else { var text=UI.Text(Data.Text(row,"text","")); text.Margin=new Thickness(0,0,0,8); parent.Children.Add(text); }
             }
@@ -651,52 +761,86 @@ namespace Denghuo.Native {
                 scroll.ScrollToVerticalOffset(position);
             }));
         }
+        static Border HealingValue(string label,string value) {
+            var amount=UI.Text("+"+value+" HP",14,UI.Heal);
+            amount.FontFamily=UI.NumericFont; amount.FontWeight=FontWeights.SemiBold;
+            return new Border { Child=UI.Stack(UI.Text(label,10,UI.Secondary),amount), Background=UI.Well,
+                BorderBrush=UI.Line, BorderThickness=new Thickness(1), CornerRadius=new CornerRadius(4), Padding=new Thickness(6,3,6,3) };
+        }
         FrameworkElement Insight(Dictionary<string,object> row) {
-            string id=Data.Text(row,"id",""), title=Data.Text(row,"resource_name",Data.Text(row,"title","")), brief=Data.Text(row,"summary","");
-            bool critical=Data.Text(row,"severity","")=="critical";
-            var body=UI.Stack(UI.Text(Data.Text(row,"body",""),11));
-            foreach(string key in new[]{"assumption","basis"}) { string value=Data.Text(row,key,""); if(value.Length>0) body.Children.Add(UI.Text(value,10,UI.Muted)); }
-            var words=UI.Stack(); var name=UI.Text(title,12,critical ? UI.Gold : UI.Ink); name.FontWeight=FontWeights.SemiBold; words.Children.Add(name);
-            if(brief.Length>0 && brief!=title) { var value=UI.Text(brief,11,UI.Muted); value.Margin=new Thickness(0,2,0,0); body.Children.Insert(0,value); }
-            if(!critical && brief.Length>0) { var compact=UI.Text(Data.Text(row,"compact_summary",brief),10,UI.Muted); compact.Margin=new Thickness(0,2,0,0); words.Children.Add(compact); }
-            var header=new DockPanel(); object[] rawActions=Data.Array(row,"actions");
-            if(!critical && rawActions.Length>0 && (!row.ContainsKey("show_artwork") || Data.Flag(row,"show_artwork"))) {
+            string id=Data.Text(row,"id",""), entry=Data.Text(row,"resource_entry","");
+            string title=Data.Text(row,"resource_name",Data.Text(row,"title","")), severity=Data.Text(row,"severity","");
+            if(entry.Length>0 && row.ContainsKey("quantity")) title+=" ×"+Data.Text(row,"quantity","");
+            var name=UI.Text(title,13); name.FontWeight=FontWeights.SemiBold; name.VerticalAlignment=VerticalAlignment.Center;
+            var headingRow=new DockPanel(); object[] rawActions=Data.Array(row,"actions");
+            if(severity!="critical" && rawActions.Length>0 && (!row.ContainsKey("show_artwork") || Data.Flag(row,"show_artwork"))) {
                 int index=(int)Data.Number((Dictionary<string,object>)rawActions[0],"index");
-                if(index>=0 && index<overviewArtworks.Length) { var art=UI.Artwork((Dictionary<string,object>)overviewArtworks[index],20); art.VerticalAlignment=VerticalAlignment.Top; DockPanel.SetDock(art,Dock.Left); header.Children.Add(art); }
+                if(index>=0 && index<overviewArtworks.Length) {
+                    var art=UI.Artwork((Dictionary<string,object>)overviewArtworks[index],28,Data.Flag(row,"cursed"),Data.Number(row,"upgrade"));
+                    DockPanel.SetDock(art,Dock.Left); headingRow.Children.Add(art);
+                }
             }
-            header.Children.Add(words); bool expanded; insightExpanded.TryGetValue(id,out expanded);
-            var section=UI.Section(title,body,expanded); section.Header=header; section.Margin=new Thickness(0);
-            section.Expanded+=delegate { insightExpanded[id]=true; QueueBriefFit(); }; section.Collapsed+=delegate { insightExpanded[id]=false; QueueBriefFit(); }; insightControls[id]=section;
-            var actions=new WrapPanel(); int n=0;
+            headingRow.Children.Add(name);
+            var header=UI.Stack(headingRow);
+            var healing=Data.Object(row,"healing");
+            string brief=Data.Text(row,"compact_summary",Data.Text(row,"summary",""));
+            if(healing.ContainsKey("first") && healing.ContainsKey("total")) {
+                bool instant=Data.Text(healing,"timing","gradual")=="instant";
+                var first=HealingValue(instant ? "本次即时恢复" : entry=="items.waterskin" ? "饮用首次恢复" : "单瓶首次恢复",Data.Text(healing,"first",""));
+                var total=HealingValue(instant ? "本次合计" : "逐回合最多",Data.Text(healing,"total",""));
+                first.Margin=new Thickness(0,0,2,0); total.Margin=new Thickness(2,0,0,0);
+                var values=new UniformGrid { Columns=2,Margin=new Thickness(0,5,0,0) };
+                values.Children.Add(first); values.Children.Add(total); header.Children.Add(values);
+                brief=Data.Text(healing,"note","");
+                if(brief.Length==0) brief=Data.Text(row,"assumption","");
+            }
+            if(brief.Length>0) { var text=UI.Text(brief,11,UI.Secondary); text.Margin=new Thickness(0,3,0,0); header.Children.Add(text); }
+            var body=new StackPanel();
+            foreach(string key in new[]{"body","assumption","basis"}) {
+                string value=Data.Text(row,key,""); if(value.Length>0 && value!=brief) body.Children.Add(UI.Text(value,11,UI.Secondary));
+            }
+            var actions=new WrapPanel();
             foreach(object raw in rawActions) {
                 var action=(Dictionary<string,object>)raw; int index=(int)Data.Number(action,"index"); if(index<0 || index>=overviewTokens.Length) continue;
-                string text=Data.Text(action,"text","查看数值"); var button=UI.Button(!critical && rawActions.Length==1 ? "计算 ›" : text+" ›",delegate { Host.Send("reference","index",index,"token",Convert.ToString(overviewTokens[index])); });
-                UI.Name(button,text); button.FontSize=11; button.MinHeight=25; button.Padding=new Thickness(6,3,6,3); button.Margin=new Thickness(4,0,0,0); button.Background=Brushes.Transparent; button.Foreground=UI.Gold;
-                actions.Children.Add(button); insightControls[id+"/"+text]=button; n++;
+                string text=Data.Text(action,"text","查看数值");
+                var button=UI.Button(text,delegate { Host.Send("reference","index",index,"token",Convert.ToString(overviewTokens[index])); });
+                button.FontSize=11; button.Background=UI.Elevated; button.Foreground=UI.Gold;
+                actions.Children.Add(button); insightControls[id+"/"+text]=button;
             }
-            var grid=new Grid(); grid.ColumnDefinitions.Add(new ColumnDefinition()); grid.ColumnDefinitions.Add(new ColumnDefinition { Width=GridLength.Auto }); grid.Children.Add(section);
-            if(n==1 && !critical) { Grid.SetColumn(actions,1); actions.VerticalAlignment=VerticalAlignment.Top; actions.Margin=new Thickness(0,4,0,0); grid.Children.Add(actions); }
-            else if(n>0) { actions.Margin=new Thickness(0,4,0,0); body.Children.Add(actions); }
-            return new Border { Child=grid, BorderBrush=critical ? UI.Gold : UI.Line, BorderThickness=new Thickness(critical ? 2 : 0,0,0,critical ? 0 : 1), Padding=new Thickness(critical ? 6 : 0,0,0,4), Margin=new Thickness(0,0,0,5) };
+            if(actions.Children.Count>0) { actions.Margin=new Thickness(0,5,0,0); body.Children.Add(actions); }
+            bool expanded; insightExpanded.TryGetValue(id,out expanded);
+            var section=UI.Section(title,body,expanded); section.Header=header; section.Margin=new Thickness(0);
+            section.Expanded+=delegate { insightExpanded[id]=true; }; section.Collapsed+=delegate { insightExpanded[id]=false; }; insightControls[id]=section;
+            var card=UI.Card(section);
+            if(entry.Length==0) {
+                card.BorderThickness=new Thickness(3,1,1,1);
+                card.BorderBrush=severity=="critical" ? UI.Danger : id.StartsWith("curse_") ? UI.Curse :
+                    severity=="warning" || Data.Number(row,"priority")==1 ? UI.Warn : UI.Gold;
+            }
+            return card;
         }
         void RenderOverview(Dictionary<string,object> data) {
             overviewTokens=Data.Array(data,"reference_tokens"); overviewArtworks=Data.Array(data,"reference_artworks");
-            var calculations=new List<Dictionary<string,object>>(); var seen=new HashSet<string>();
+            var rows=new List<Dictionary<string,object>>(); var seen=new HashSet<string>();
             foreach(string group in new[]{"insights","secondary_advice"}) foreach(object raw in Data.Array(data,group)) {
-                var row=raw as Dictionary<string,object>; if(row==null || Data.Text(row,"resource_entry","").Length==0 || !Data.Flag(row,"has_result")) continue;
-                if(seen.Add(Data.Text(row,"id",""))) calculations.Add(row);
+                var row=raw as Dictionary<string,object>; if(row==null) continue;
+                // Python orders primary action limits, equipment warnings and useful resources.
+                // Secondary rows only supplement these with other confirmed resource results.
+                if(group=="secondary_advice" && (Data.Text(row,"resource_entry","").Length==0 || !Data.Flag(row,"has_result"))) continue;
+                if(seen.Add(Data.Text(row,"id",""))) rows.Add(row);
             }
             var pinned=Data.Object(data,"pinned_reference"); string readError=Data.Text(data,"read_error","");
-            string signature=new JavaScriptSerializer { MaxJsonLength=524288 }.Serialize(Data.Map("calculations",calculations,"pin",pinned,"read_error",readError));
+            var artKeys=new List<string>(); foreach(object art in overviewArtworks) artKeys.Add(Data.Text((Dictionary<string,object>)art,"sha256",""));
+            string signature=new JavaScriptSerializer { MaxJsonLength=524288 }.Serialize(Data.Map("rows",rows,"art",artKeys,"pin",pinned,"read_error",readError));
             if(signature==overviewText) return; overviewText=signature;
             string focusKey=""; var focused=workFocus as DependencyObject;
-            foreach(var pair in insightControls) if(pair.Value==focused || focused!=null && pair.Value.IsAncestorOf(focused)) { focusKey=pair.Key; break; }
+            foreach(var pair in insightControls) if(pair.Key.Length>focusKey.Length && (pair.Value==focused || focused!=null && pair.Value.IsAncestorOf(focused))) focusKey=pair.Key;
             bool restore=focusKey.Length>0 && IsActive && !Collapsed && Brief && Keyboard.FocusedElement==workFocus;
             summary.Children.Clear(); insightControls.Clear();
             if(readError.Length>0) {
                 var reconnect=UI.Button("检查连接",delegate { OpenPage("settings"); Host.Settings.OpenConnection(); }); reconnect.ToolTip=readError;
                 summary.Children.Add(UI.Buttons(reconnect,UI.Button("重试",delegate { Host.Send("refresh"); })));
-            } else foreach(var row in calculations) summary.Children.Add(Insight(row));
+            } else foreach(var row in rows) summary.Children.Add(Insight(row));
             if(pinned.Count>0) {
                 var open=UI.Button("",delegate { OpenPage("lookup"); Host.Send("view_pin","surface","lookup"); });
                 string title=Data.Text(pinned,"title","固定参考"), value=Data.Text(pinned,"summary","");
@@ -707,7 +851,63 @@ namespace Denghuo.Native {
             if(focusKey.Length>0) { workFocus=target; if(restore) Dispatcher.BeginInvoke(new Action(delegate { if(IsActive && !Collapsed && Brief && target.IsVisible) target.Focus(); })); }
             QueueBriefFit();
         }
-        public void Render(Dictionary<string,object> d) { rendering=true; try { life.Text=Data.Text(d,"life",""); statistics.Text=Data.Text(d,"statistics",""); snapshotNotes.Text=Data.Text(d,"snapshot_notes",""); source.Text=Data.Text(d,"source","等待游戏保存"); sourceBrief.ToolTip=Data.Text(d,"source_brief",source.Text); sourceBrief.Text=Data.Text(d,"source_badge","来源"); sourceBrief.Foreground=Data.Flag(d,"source_warning") ? UI.Gold : UI.Muted; UI.Name(sourceDetails,"连接与备份 · "+sourceBrief.Text); protection.Text=Data.Text(d,"protection","等待备份"); Error(Data.Text(d,"error","")); RenderOverview(d); UI.Replace(saveRoot,Data.Text(d,"save_root","")); startup.SelectedIndex=Data.Text(d,"startup_surface","native")=="native" ? 0 : 1; slot.SelectedIndex=(int)Math.Max(0,Math.Min(6,Data.Number(d,"slot"))); top.IsChecked=Data.Flag(d,"topmost"); if(!attached) Topmost=top.IsChecked==true; if(Host.Settings!=null && Host.Settings.Connection!=null) Host.Settings.Connection.IsEnabled=!Data.Flag(d,"io_busy");
+        void UpdateBackupPulse(Dictionary<string,object> hud,bool eligible) {
+            string owner=Data.Text(hud,"owner",""), stamp=Data.Text(hud,"backup_stamp","");
+            bool waiting=Data.Text(hud,"backup_state","")=="waiting";
+            if(owner!=backupOwner) {
+                backupOwner=owner; backupStamp=stamp.Length>0 || waiting ? stamp : null;
+                backupPulse.BeginAnimation(OpacityProperty,null);
+                return;
+            }
+            if(!eligible) backupPulse.BeginAnimation(OpacityProperty,null);
+            if(stamp.Length==0) {
+                if(backupStamp==null && waiting) backupStamp="";
+                return; // A pending poll never clears the last confirmed receipt.
+            }
+            if(stamp==backupStamp) return;
+            if(backupStamp!=null && eligible && Collapsed && IsVisible) {
+                var pulse=new DoubleAnimation(1,SystemParameters.ClientAreaAnimation ? 0 : 1,TimeSpan.FromMilliseconds(1800));
+                pulse.FillBehavior=FillBehavior.Stop; backupPulse.BeginAnimation(OpacityProperty,pulse);
+            }
+            backupStamp=stamp;
+        }
+        void RenderStatus(Dictionary<string,object> data) {
+            var hud=Data.Object(data,"hud");
+            string floor=Data.Text(hud,"depth",""), slotText=Data.Text(hud,"slot",Data.Number(data,"slot")==0 ? "自动" : Data.Text(data,"slot","自动"));
+            slotFloor.Text="槽位 "+slotText+(floor.Length>0 ? " · "+floor+"F" : "");
+            handleFloor.Text=floor.Length>0 ? floor+"F" : "—";
+            string freshness=Data.Text(hud,"freshness","waiting"), badge=Data.Text(data,"source_badge","等待保存");
+            if(freshness=="offline") badge=Data.Text(data,"read_error","").Length>0 ? "读取受阻" : "离线快照";
+            else if(freshness=="waiting") badge="等待保存";
+            else if(freshness=="fresh") badge="新鲜快照";
+            string savedAt=Data.Text(hud,"saved_at","");
+            sourceBrief.Text=(savedAt.Length>0 ? savedAt+" · " : "")+badge;
+            bool fresh=freshness=="fresh", dangerous=fresh && Data.Flag(hud,"critical");
+            sourceBrief.Foreground=fresh ? UI.Secondary : UI.Stale;
+            source.Text=Data.Text(data,"source","等待游戏保存"); sourceBrief.ToolTip=Data.Text(data,"source_brief",source.Text);
+            snapshotNotes.Text=Data.Text(data,"snapshot_notes","");
+            protection.Text=Data.Text(data,"protection","等待备份");
+            string backup=Data.Text(hud,"backup_state","");
+            if(backup=="working") protection.Text="核对备份中";
+            Brush shieldColor=Data.Flag(hud,"protected") ? UI.Heal : backup=="blocked" ? UI.Danger : backup=="paused" ? UI.Stale : UI.Muted;
+            protection.Foreground=shield.Stroke=shieldColor;
+            UI.Name(sourceDetails,"连接与备份 · "+sourceBrief.Text+" · "+protection.Text);
+            handleLamp.Opacity=fresh ? 1 : .42;
+            dangerLamp.Visibility=dangerous ? Visibility.Visible : Visibility.Hidden;
+            staleClock.Visibility=fresh ? Visibility.Hidden : Visibility.Visible;
+            handle.BorderBrush=dangerous ? UI.Danger : fresh ? UI.Glow : UI.Strong;
+            UpdateBackupPulse(hud,fresh && !dangerous);
+
+            string hero=Data.Text(hud,"hero",""), hp=Data.Text(data,"hp",""), ht=Data.Text(data,"ht","");
+            previewIdentity.Text=slotFloor.Text+(hero.Length>0 ? " · "+hero : "");
+            previewHealth.Text=(hp.Length>0 && ht.Length>0 ? "HP "+hp+"/"+ht+" · " : "")+sourceBrief.Text;
+            string tip=Data.Text(hud,"tip","");
+            previewTip.Text=tip.Length==0 || fresh ? tip : "快照提醒 · "+tip;
+            previewTip.Visibility=tip.Length>0 ? Visibility.Visible : Visibility.Collapsed;
+            previewTip.Foreground=dangerous ? UI.Danger : fresh ? UI.Gold : UI.Secondary;
+            AutomationProperties.SetHelpText(handle,previewIdentity.Text+" · "+previewHealth.Text+" · "+previewTip.Text);
+        }
+        public void Render(Dictionary<string,object> d) { rendering=true; try { RenderStatus(d); Error(Data.Text(d,"error","")); RenderOverview(d); UI.Replace(saveRoot,Data.Text(d,"save_root","")); startup.SelectedIndex=Data.Text(d,"startup_surface","native")=="native" ? 0 : 1; slot.SelectedIndex=(int)Math.Max(0,Math.Min(6,Data.Number(d,"slot"))); top.IsChecked=Data.Flag(d,"topmost"); if(!attached) Topmost=top.IsChecked==true; if(Host.Settings!=null && Host.Settings.Connection!=null) Host.Settings.Connection.IsEnabled=!Data.Flag(d,"io_busy");
             RenderFloor(Data.Object(d,"floor_guide"));
             RenderUpdates(Data.Object(d,"update"));
         } finally { rendering=false; QueueBriefFit(); } }

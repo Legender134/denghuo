@@ -136,14 +136,36 @@ export function createAlchemy(modules) {
 
   function alchemyChanged(){feature.alchemyGeneration++;feature.alchemyRequest++;feature.alchemyDiscoveryRequest++;feature.alchemyDirty=true;feature.alchemyUnsaved=true;for(const button of feature.alchemyProducerButtons)button.disabled=true;renderAlchemyOrigin();if(dom.$('#alchemy-stale'))dom.$('#alchemy-stale').hidden=false;renderAlchemyDiscovery();}
 
-  function alchemySelectedInstances(field,family){let allowed=feature.alchemyCatalog[field.group]||[];if(family.id==='trinket-upgrade')allowed=[...allowed,...(feature.alchemyCatalog.catalyst||[])];return feature.alchemyRaw.resources.filter(row=>allowed.includes(row.id)).map(row=>[row.key,alchemyName(row.id)+' · '+row.key]);}
+  function instanceLabel(key,resources=feature.alchemyRaw.resources){
+    const index=resources.findIndex(row=>row.key===key);
+    return index<0?'原库存实例（当前未登记）':'库存 #'+(index+1);
+  }
+
+  function goalLabel(key,targets=feature.alchemyResult?.targets||[]){
+    const index=targets.findIndex(row=>row.key===key);
+    return index>=0?'目标 #'+(index+1):'前置制作';
+  }
+
+  function ingredient(id,label){
+    const node=alchemyNode('span','','ingredient');
+    node.innerHTML=modules.references.referenceImageHTML(id,label);
+    node.append(alchemyNode('strong',label));
+    return node;
+  }
+
+  function stockOrigin(origin){
+    const names={known:'已知快照',planned:'前置产出',manual:'手填假设'};
+    return names[origin]||'来源待确认';
+  }
+
+  function alchemySelectedInstances(field,family){let allowed=feature.alchemyCatalog[field.group]||[];if(family.id==='trinket-upgrade')allowed=[...allowed,...(feature.alchemyCatalog.catalyst||[])];return feature.alchemyRaw.resources.filter(row=>allowed.includes(row.id)).map(row=>[row.key,alchemyName(row.id)+' · '+instanceLabel(row.key)]);}
 
   function renderAlchemyChoices(parent,family,selection){
     if(!family?.choices?.length)return;const grid=alchemyNode('div','','form-grid');parent.append(grid);
     for(const field of family.choices){const name=field.key,label=feature.alchemyChoiceLabels[name]||name;
       if(field.type==='instance-list'){
         const box=alchemyNode('fieldset');box.append(alchemyNode('legend',label+'（整根 / 整堆全部消耗）'));const available=alchemySelectedInstances(field,family),selected=selection[name]||(selection.source_key?[selection.source_key]:[]);
-        for(const old of selected)if(!available.some(row=>row[0]===old))available.push([old,'原实例 '+old+'（当前库存没有匹配）']);if(!available.length)box.append(alchemyNode('p','请先添加或明确带入对应库存实例。','muted'));
+        for(const old of selected)if(!available.some(row=>row[0]===old))available.push([old,instanceLabel(old)]);if(!available.length)box.append(alchemyNode('p','请先添加或明确带入对应库存实例。','muted'));
         for(const [id,text] of available){const labelNode=alchemyNode('label',text,'check-inline'),input=alchemyNode('input');input.type='checkbox';input.checked=selected.includes(id);input.alchemyRead=()=>{const values=new Set(selection[name]||(selection.source_key?[selection.source_key]:[]));if(values.has(id)!==input.checked){input.checked?values.add(id):values.delete(id);selection[name]=Array.from(values);delete selection.source_key;}};feature.alchemyControls.push(input);input.addEventListener('change',()=>alchemyEdit(()=>input.alchemyRead(),input));labelNode.prepend(input);box.append(labelNode);}grid.append(box);
       }else if(field.type==='three-items'){for(let index=0;index<3;index++)alchemyField(grid,label+' '+(index+1),selection[name]?.[index]||'',value=>{if((selection[name]?.[index]??'')!==value){selection[name]??=['','',''];selection[name][index]=value;}},(field.allowed||[]).map(id=>[id,alchemyName(id)]));}
       else{const options=field.type==='instance'?alchemySelectedInstances(field,family):field.type==='selection'?[['0','第1项'],['1','第2项'],['2','第3项'],['3','第4项']]:field.type==='level'?[['1','+1'],['2','+2'],['3','+3']]:(field.allowed||[]).map(id=>[id,alchemyName(id)]);alchemyField(grid,label,selection[name]??'',value=>{if((selection[name]??'')!==value)selection[name]=value;},options);}
@@ -155,11 +177,46 @@ export function createAlchemy(modules) {
   function addAlchemyTarget(id,quantity='1',selection={}){captureAlchemyFields();if(feature.alchemyRaw.format!==2)throw new Error('旧方案使用批次语义；请先明确以产出目标编辑副本');if(!alchemyFamily(id))throw new Error('请选择已核对配方');if(feature.alchemyRaw.targets.length>=64)throw new Error('最多64个目标');let key;do{key='goal-'+(++feature.alchemySerial);}while(feature.alchemyRaw.targets.some(row=>row.key===key));alchemyEdit(()=>feature.alchemyRaw.targets.push({key,recipe:id,quantity:feature.alchemyText(quantity),choices:alchemyRawChoices(selection)}));renderAlchemyEditor();dom.$('#alchemy-targets').focus();}
 
   function renderAlchemyTargets(){
-    const root=dom.$('#alchemy-targets');root.replaceChildren();root.hidden=feature.alchemyRaw.format!==2;if(root.hidden)return;
-    for(const [index,row] of feature.alchemyRaw.targets.entries()){const card=alchemyNode('fieldset');card.append(alchemyNode('legend','目标 '+(index+1)));const grid=alchemyNode('div','','form-grid');card.append(grid);alchemyField(grid,'目标配方',row.recipe,value=>{if(row.recipe!==value){row.recipe=value;row.choices={};}},feature.alchemyFamilies.map(f=>[f.id,f.name+(f.group?' · '+f.group:'')]),renderAlchemyEditor);alchemyField(grid,'本次希望制作的产出（件）',row.quantity,value=>row.quantity=value);
-      const family=alchemyFamily(row.recipe);card.append(alchemyNode('p',alchemyRecipeDescription(family),'muted'));renderAlchemyChoices(card,family,row.choices);const actions=alchemyNode('div','','form-actions');
-      for(const [text,offset] of [['上移',-1],['下移',1]]){const button=alchemyButton(text,()=>{alchemyEdit(()=>{const other=index+offset;[feature.alchemyRaw.targets[index],feature.alchemyRaw.targets[other]]=[feature.alchemyRaw.targets[other],feature.alchemyRaw.targets[index]];});renderAlchemyEditor();});button.disabled=index+offset<0||index+offset>=feature.alchemyRaw.targets.length;actions.append(button);}actions.append(alchemyButton('移除此目标',()=>{alchemyEdit(()=>feature.alchemyRaw.targets.splice(index,1));renderAlchemyEditor();}));card.append(actions);root.append(card);
-    }if(!feature.alchemyRaw.targets.length)root.append(alchemyNode('p','尚无目标。选择上方配方，再添加一个产出目标。','muted'));
+    const root=dom.$('#alchemy-targets');
+    root.replaceChildren();root.hidden=feature.alchemyRaw.format!==2;
+    if(root.hidden)return;
+    const targets=feature.alchemyRaw.targets;
+    for(const [index,row] of targets.entries()){
+      const card=alchemyNode('fieldset'),family=alchemyFamily(row.recipe);
+      card.dataset.goalKey=row.key;
+      const legend=alchemyNode('legend','目标 #'+(index+1)+' · ');
+      legend.append(ingredient(family?.output||(family?.possible_outputs?.length===1?family.possible_outputs[0]:null),family?.name||'待选配方'));
+      const grid=alchemyNode('div','','form-grid');
+      card.append(legend,alchemyNode('p',alchemyRecipeDescription(family),'muted'),grid);
+      alchemyField(grid,'目标配方',row.recipe,value=>{if(row.recipe!==value){row.recipe=value;row.choices={};}},feature.alchemyFamilies.map(f=>[f.id,f.name+(f.group?' · '+f.group:'')]),renderAlchemyEditor);
+      const amount=alchemyField(grid,'本次希望制作的产出（件）',row.quantity,value=>row.quantity=value);
+      const stepper=alchemyNode('div','','quantity-stepper');
+      grid.append(stepper);stepper.append(amount.parentNode);
+      for(const [sign,offset] of [['−',-1],['+',1]]){
+        const button=alchemyButton(sign,()=>{
+          const current=alchemyNumber(amount.value,'目标数量');
+          const next=Math.max(1,Math.min(2147483647,current+offset));
+          alchemyEdit(()=>{row.quantity=amount.value=String(next);},amount);
+        });
+        button.setAttribute('aria-label',(offset<0?'减少':'增加')+'目标 #'+(index+1)+' 数量');stepper.append(button);
+      }
+      renderAlchemyChoices(card,family,row.choices);
+      const actions=alchemyNode('div','','form-actions');
+      for(const [text,offset] of [['上移',-1],['下移',1]]){
+        const other=index+offset;
+        const button=alchemyButton(text,()=>{
+          alchemyEdit(()=>{[targets[index],targets[other]]=[targets[other],targets[index]];});
+          renderAlchemyEditor();root.children[other]?.querySelector('select')?.focus();
+        });
+        button.disabled=other<0||other>=targets.length;actions.append(button);
+      }
+      actions.append(alchemyButton('移除此目标',()=>{
+        alchemyEdit(()=>targets.splice(index,1));renderAlchemyEditor();
+        (root.children[Math.min(index,targets.length-1)]?.querySelector('select')||root).focus();
+      }));
+      card.append(actions);root.append(card);
+    }
+    if(!targets.length)root.append(alchemyNode('p','尚无目标。选择配方后即可添加。','muted'));
   }
 
   function alchemyResourceState(parent,row){
@@ -171,9 +228,13 @@ export function createAlchemy(modules) {
   function addAlchemyResource(id){captureAlchemyFields();if(feature.alchemyRaw.format!==2)throw new Error('逐实例资源请在目标模式中编辑');if(!id)throw new Error('请选择材料身份');if(feature.alchemyRaw.resources.length>=256)throw new Error('库存实例最多256项');let key;do{key='manual-'+(++feature.alchemySerial);}while(feature.alchemyRaw.resources.some(row=>row.key===key));alchemyEdit(()=>feature.alchemyRaw.resources.push({key,id,quantity:'1',reserve:'0',origin:'manual',state:{}}));renderAlchemyEditor();}
 
   function renderAlchemyMaterials(){
-    const root=dom.$('#alchemy-materials');if(!root||!feature.alchemyInitialized)return;root.replaceChildren();const legacy=feature.alchemyRaw.format!==2;root.append(alchemyNode('h2',legacy?'旧方案材料总量':'库存'));if(legacy)root.append(alchemyNode('p','旧方案按同身份总量与批次计算；状态或多目标需转换副本。','muted'));else{const scope=alchemyNode('details');scope.append(alchemyNode('summary','库存规则'),alchemyNode('p','每行是一件原物品或一个原始堆。相同身份但等级、耐久、生熟或来源不同，不能合并；同一实际堆不能重复登记。','muted'));root.append(scope);}
-    if(!legacy){const add=alchemyNode('div','','form-grid'),label=alchemyNode('label','添加明确手填的物品 / 原始堆'),select=alchemyNode('select');select.id='alchemy-resource-type';alchemyOptions(select,feature.alchemyCatalog.items,'','请选择标准身份');label.append(select);add.append(label,alchemyButton('添加一个独立实例',()=>addAlchemyResource(select.value)));root.append(add);}
-    for(const row of feature.alchemyRaw.resources){const card=alchemyNode('fieldset');card.append(alchemyNode('legend',alchemyName(row.id)+(row.key?' · '+row.key:'')));const grid=alchemyNode('div','','form-grid');card.append(grid);if(!legacy&&!feature.alchemyCatalog.items.some(item=>item.id===row.id)&&feature.alchemyCatalog.known_names?.[row.id])card.append(alchemyNode('p','此已知物品仅作库存参考，不参与本版炼金配方；计算不会消耗它。','muted'));if(!legacy)alchemyField(grid,'标准身份',row.id,value=>{if(row.id!==value){row.id=value;row.state={};row.origin='manual';}},feature.alchemyCatalog.items,renderAlchemyEditor);alchemyField(grid,legacy?'现有总量（件）':'原始实例数量（件）',row.quantity,value=>{if(row.quantity!==value){row.quantity=value;row.origin='manual';}});alchemyField(grid,'最低保留（件）',row.reserve,value=>row.reserve=value);const origin=alchemyNode('p','','muted');origin.setAttribute('data-alchemy-origin',row.key||row.id);card.append(origin);if(!legacy){alchemyResourceState(card,row);card.append(alchemyButton('移除此库存实例',()=>{alchemyEdit(()=>feature.alchemyRaw.resources=feature.alchemyRaw.resources.filter(item=>item!==row));renderAlchemyEditor();}));}root.append(card);}if(!feature.alchemyRaw.resources.length)root.append(alchemyNode('p','尚未登记库存；可以明确带入已知实例，或逐项手填。','muted'));
+    const root=dom.$('#alchemy-materials');if(!root||!feature.alchemyInitialized)return;root.replaceChildren();const legacy=feature.alchemyRaw.format!==2;root.append(alchemyNode('h2',legacy?'旧方案材料总量':'已登记库存实例'));if(legacy)root.append(alchemyNode('p','旧方案按同身份总量与批次计算；状态或多目标需转换副本。','muted'));else{const scope=alchemyNode('details');scope.append(alchemyNode('summary','库存规则'),alchemyNode('p','每行是一件原物品或一个原始堆。相同身份但等级、耐久、生熟或来源不同，不能合并；同一实际堆不能重复登记。','muted'));root.append(scope);}
+    if(!legacy){const add=alchemyNode('div','','form-grid'),label=alchemyNode('label','添加库存实例'),select=alchemyNode('select');select.id='alchemy-resource-type';alchemyOptions(select,feature.alchemyCatalog.items,'','请选择标准身份');label.append(select);add.append(label,alchemyButton('添加一个独立实例',()=>addAlchemyResource(select.value)));root.append(add);}
+    for(const row of feature.alchemyRaw.resources){
+      const card=alchemyNode('details','','alchemy-stock'),summary=alchemyNode('summary'),count=alchemyNode('small');
+      const key=row.key||row.id;card.dataset.stockKey=key;count.setAttribute('data-stock-count',key);
+      summary.append(ingredient(row.id,alchemyName(row.id)),count);card.append(summary);
+      const grid=alchemyNode('div','','form-grid');card.append(grid);if(!legacy&&!feature.alchemyCatalog.items.some(item=>item.id===row.id)&&feature.alchemyCatalog.known_names?.[row.id])card.append(alchemyNode('p','此已知物品仅作库存参考，不参与本版炼金配方；计算不会消耗它。','muted'));if(!legacy)alchemyField(grid,'标准身份',row.id,value=>{if(row.id!==value){row.id=value;row.state={};row.origin='manual';}},feature.alchemyCatalog.items,renderAlchemyEditor);alchemyField(grid,legacy?'现有总量（件）':'原始实例数量（件）',row.quantity,value=>{if(row.quantity!==value){row.quantity=value;row.origin='manual';}});alchemyField(grid,'最低保留（件）',row.reserve,value=>row.reserve=value);const origin=alchemyNode('p','','muted');origin.setAttribute('data-alchemy-origin',row.key||row.id);card.append(origin);if(!legacy){alchemyResourceState(card,row);card.append(alchemyButton('移除此库存实例',()=>{alchemyEdit(()=>feature.alchemyRaw.resources=feature.alchemyRaw.resources.filter(item=>item!==row));renderAlchemyEditor();}));}root.append(card);}if(!feature.alchemyRaw.resources.length)root.append(alchemyNode('p','尚未登记库存；可以明确带入已知实例，或逐项手填。','muted'));
   }
 
   function renderAlchemyChains(){
@@ -213,29 +274,93 @@ export function createAlchemy(modules) {
 
   function convertAlchemyLegacy(){captureAlchemyFields();if(feature.alchemyRaw.format===2)return;const recipe=feature.alchemyRecipes.find(row=>row.id===feature.alchemyRaw.recipe);if(!recipe||feature.alchemyRaw.recipe_version!=='4.0.2')throw new Error('旧配方或版本未核对，不能推测转换数量；原方案保留');const quantity=alchemyNumber(feature.alchemyRaw.batches,'旧批次')*recipe.quantity;if(!Number.isSafeInteger(quantity)||quantity>2147483647)throw new Error('换算产出超出游戏上限，请先调整批次');alchemyEdit(()=>{feature.alchemyRaw={format:2,recipe_version:'4.0.2',targets:[{key:'goal-'+(++feature.alchemySerial),recipe:recipe.id,quantity:String(quantity),choices:{}}],resources:feature.alchemyRaw.resources.map(row=>({...row,key:'manual-'+(++feature.alchemySerial),state:{}})),energy:feature.alchemyRaw.energy,energy_reserve:feature.alchemyRaw.energy_reserve,energy_origin:feature.alchemyRaw.energy_origin,reference_version:feature.alchemyRaw.reference_version,chains:{}};feature.alchemySavedPlan=null;feature.alchemyResult=null;});renderAlchemyEditor();renderAlchemyResult();dom.toast('已创建独立的产出目标副本，原命名方案保留。');}
 
+  function renderEnergyBudget(){
+    const meter=dom.$('#alchemy-energy-meter');
+    if(!meter)return;
+    const {energy,energy_reserve:reserve}=feature.alchemyRaw;
+    const valid=[energy,reserve].every(v=>/^\d+$/.test(String(v).trim())&&Number.isSafeInteger(Number(v)))&&Number(energy)>=Number(reserve);
+    meter.hidden=!valid;
+    if(!valid)return;
+    const available=Number(energy)-Number(reserve);
+    const ledger=!feature.alchemyDirty&&feature.alchemyResult?.energy;
+    const bar=dom.$('#alchemy-energy-bar'),legend=dom.$('#alchemy-energy-legend');
+    bar.max=Math.max(1,available);bar.value=ledger?ledger.spent:0;
+    bar.hidden=!ledger||available===0;
+    legend.replaceChildren();
+    if(ledger)legend.append(alchemyNode('span','计划消耗 '+ledger.spent+' 点','energy-spent'),alchemyNode('span','可再用 '+ledger.spendable_remaining+' 点','energy-free'));
+    else legend.append(alchemyNode('span','待计算 · 可分配 '+available+' 点'));
+    if(Number(reserve)>0)legend.append(alchemyNode('span','最低保留 '+reserve+' 点'));
+  }
+
   function renderAlchemyOrigin(){
     if(!dom.$('#alchemy-status'))return;const current=store.state,changed=feature.alchemySource.mode==='save'&&current&&(feature.alchemySource.snapshot_at!==current.modified||feature.alchemySource.slot!==(current.active_slot??null)||current.error||current.settings?.mode&&current.settings.mode!=='save');
     dom.$('#alchemy-status').textContent=(feature.alchemySavedPlan?'固定方案「'+feature.alchemySavedPlan.name+'」':feature.alchemySource.mode==='save'?'明确带入的固定存档参考':'明确手填假设')+(feature.alchemySource.snapshot_at?' · '+dom.fmtTime(feature.alchemySource.snapshot_at):'')+'。材料不会自动跟随当前角色。'+(changed?'当前快照已变化，请核对后明确重新带入；旧条件保留。':'')+(feature.alchemyDirty?'原始输入已变化，以下旧结果尚未重算。':feature.alchemyUnsaved?'当前结果尚未命名保存。':'')+(feature.alchemyRuleChanged?'保存或读取时的规则不同，请核对当前4.0.2；原条件不会自动改版。':'')+(feature.alchemySavedPlan?.note?' 用途 / 假设：'+feature.alchemySavedPlan.note:'');dom.$('#alchemy-energy-origin').textContent=feature.alchemyRaw.energy_origin==='known'?'固定存档的Dungeon能量；没有自动计入未确认可用的工具包。':'明确手填本次可支配总量，可包含已经确认可用的工具包；未确认时请勿计入。';
-    dom.$('#alchemy-save').disabled=feature.alchemyPending||feature.alchemyDirty||!feature.alchemyResult;dom.$('#alchemy-copy').disabled=feature.alchemyPending||feature.alchemyDirty||!feature.alchemyResult;dom.$('#alchemy-undo').disabled=!feature.alchemyUndo.length;dom.$('#alchemy-redo').disabled=!feature.alchemyRedo.length;dom.$('#alchemy-reload-saved').hidden=!feature.alchemySavedPlan;for(const row of feature.alchemyRaw.resources){const node=dom.$('[data-alchemy-origin="'+(row.key||row.id)+'"]');if(node)node.textContent=row.origin==='known'?'固定存档参考的已知实例':'明确手填身份、数量或状态，尚未经游戏确认';}renderAlchemyPlanMetadata();
+    dom.$('#alchemy-save').disabled=feature.alchemyPending||feature.alchemyDirty||!feature.alchemyResult;dom.$('#alchemy-copy').disabled=feature.alchemyPending||feature.alchemyDirty||!feature.alchemyResult;dom.$('#alchemy-undo').disabled=!feature.alchemyUndo.length;dom.$('#alchemy-redo').disabled=!feature.alchemyRedo.length;dom.$('#alchemy-reload-saved').hidden=!feature.alchemySavedPlan;for(const row of feature.alchemyRaw.resources){const node=dom.$('[data-alchemy-origin="'+(row.key||row.id)+'"]');if(node)node.textContent=row.origin==='known'?'固定存档参考的已知实例':'明确手填身份、数量或状态，尚未经游戏确认';
+      const count=dom.$('[data-stock-count="'+(row.key||row.id)+'"]');
+      if(count)count.textContent=stockOrigin(row.origin)+' · '+(row.quantity||'待填')+' 件 · 保留 '+(row.reserve||'待填');
+    }
+    renderEnergyBudget();renderAlchemyPlanMetadata();
   }
 
   function alchemyStateText(values){return Object.entries(values||{}).map(([key,value])=>{const label=feature.alchemyStateLabels[key]||key;if(value==null||value===''||Array.isArray(value)&&value.every(v=>!v))return label+'未知';if(Array.isArray(value))return label+'：'+value.map(alchemyName).join(' / ');const known=feature.alchemyEnums[key]?.find(row=>row[0]===String(value));return label+'：'+(known?.[1]||(key==='potion_id'?alchemyName(value):String(value)));}).join('；');}
 
-  function alchemyChoiceText(values){return Object.entries(values||{}).map(([key,value])=>(feature.alchemyChoiceLabels[key]||key)+'：'+(Array.isArray(value)?value.map(v=>key==='source_keys'?v:alchemyName(v)).join(' / '):key==='selection'?'第'+(Number(value)+1)+'项':key.endsWith('_id')?alchemyName(value):value)).join('；')||'无额外材料选择';}
+  function alchemyChoiceText(values,resources=feature.alchemyRaw.resources){
+    return Object.entries(values||{}).map(([key,value])=>{
+      const choices=Array.isArray(value)?value:[value];
+      const labels=choices.map(item=>key==='source_key'||key==='source_keys'?instanceLabel(item,resources):key==='selection'?'第'+(Number(item)+1)+'项':key==='target_level'?'+'+item:alchemyName(item));
+      return (feature.alchemyChoiceLabels[key]||key)+'：'+labels.join(' / ');
+    }).join('；')||'无额外材料选择';
+  }
 
   function alchemyYieldText(row){if(!row)return '未确定';return (row.id?alchemyName(row.id):'随机 / 未确定身份')+' ×'+(row.quantity==null?'未知':row.quantity)+' 件'+(row.yield_bounds?'（条件产量 '+row.yield_bounds.minimum+'–'+row.yield_bounds.maximum+'；'+row.yield_bounds.condition+'）':'')+(alchemyStateText(row.state)?'；'+alchemyStateText(row.state):'');}
 
-  function alchemyTable(parent,labels,rows){const wrap=alchemyNode('div','','table-scroll'),table=alchemyNode('table'),head=alchemyNode('thead'),header=alchemyNode('tr');for(const label of labels)header.append(alchemyNode('th',label));head.append(header);table.append(head);const body=alchemyNode('tbody');for(const values of rows){const row=alchemyNode('tr');for(const value of values)row.append(alchemyNode('td',feature.alchemyText(value)));body.append(row);}table.append(body);wrap.append(table);parent.append(wrap);}
+  function alchemyTable(parent,labels,rows,caption=''){
+    const wrap=alchemyNode('div','','table-scroll'),table=alchemyNode('table');
+    wrap.tabIndex=0;
+    if(caption){table.append(alchemyNode('caption',caption));wrap.setAttribute('aria-label',caption);}
+    const head=alchemyNode('thead'),header=alchemyNode('tr');
+    for(const label of labels){const cell=alchemyNode('th',label);cell.scope='col';header.append(cell);}
+    head.append(header);table.append(head);
+    const body=alchemyNode('tbody');
+    for(const values of rows){
+      const row=alchemyNode('tr');
+      for(const value of values){
+        const cell=alchemyNode('td');
+        if(value?.nodeType)cell.append(value);else cell.textContent=feature.alchemyText(value);
+        row.append(cell);
+      }
+      body.append(row);
+    }
+    table.append(body);wrap.append(table);parent.append(wrap);
+  }
 
-  function alchemyStepText(step){return (alchemyFamily(step.recipe)?.name||step.recipe)+(step.level_after!==undefined?' +'+step.level_before+' → +'+step.level_after:' · '+step.batches+'批')+'；'+(step.inputs||[]).map(row=>alchemyName(row.id)+' ×'+row.quantity+' ['+row.key+'；'+(row.origin==='known'?'已知快照':row.origin==='planned'?'前置产出':'手填假设')+']'+(alchemyStateText(row.state)?' '+alchemyStateText(row.state):'')).join(' + ')+' → '+alchemyYieldText(step.output)+'；能量 '+step.energy.before+' − '+step.energy.spent+' = '+step.energy.after+' 点';}
+  function alchemyStepText(step,resources=feature.alchemyRaw.resources){
+    return (alchemyFamily(step.recipe)?.name||step.recipe)+(step.level_after!==undefined?' +'+step.level_before+' → +'+step.level_after:' · '+step.batches+'批')+'；'+(step.inputs||[]).map(row=>alchemyName(row.id)+' ×'+row.quantity+'（'+[stockOrigin(row.origin),row.key&&row.origin!=='planned'&&instanceLabel(row.key,resources)].filter(Boolean).join(' · ')+'）'+(alchemyStateText(row.state)?' '+alchemyStateText(row.state):'')).join(' + ')+' → '+alchemyYieldText(step.output)+'；能量 '+step.energy.before+' − '+step.energy.spent+' = '+step.energy.after+' 点';
+  }
 
   function alchemyProbabilityText(probability){return '三个种子含 '+probability.distinct_seeds+' 种身份，先抽默认药池的概率 '+(100*probability.default_pool_chance)+'%；其余分支按三个种子槽抽取。治疗重抽前的初始概率：'+Object.entries(probability.initial_probabilities_before_healing_reroll||{}).filter(([,value])=>value.numerator).map(([id,value])=>alchemyName(id)+' '+value.numerator+'/'+value.denominator).join('；')+'。'+probability.healing_reroll;}
 
   function renderAlchemySteps(root,steps){
-    for(const [index,step] of (steps||[]).entries()){const card=alchemyNode('article');card.append(alchemyNode('h3','步骤 '+(index+1)+' · '+(step.key||'')+' · 目标 '+step.target),alchemyNode('p',alchemyStepText(step)));if(step.cooking_counts)card.append(alchemyNode('p','实际炖肉批次组合：'+Object.entries(step.cooking_counts).map(([size,count])=>size+'件一批 ×'+count).join('；'),'muted'));if(step.probability){card.append(alchemyNode('p',alchemyProbabilityText(step.probability),'muted'));alchemyTable(card,['药剂身份','治疗重抽前的初始概率'],Object.entries(step.probability.initial_probabilities_before_healing_reroll).map(([id,value])=>[alchemyName(id),value.numerator+'/'+value.denominator]));}if(step.source?.url&&/^https:\/\/github\.com\//.test(step.source.url)){const link=alchemyNode('a','官方4.0.2配方源码（GPL-3.0-or-later）');link.href=step.source.url;link.target='_blank';link.rel='noopener noreferrer';card.append(link);}root.append(card);}
+    for(const [index,step] of (steps||[]).entries()){
+      const card=alchemyNode('article','','alchemy-step'),family=alchemyFamily(step.recipe);
+      card.dataset.stepKey=step.key;card.dataset.goalKey=step.target;
+      const work=step.level_after!==undefined?'+'+step.level_before+' → +'+step.level_after:step.batches+' 批';
+      card.append(alchemyNode('h3','步骤 '+(index+1)+' · '+goalLabel(step.target)+' · '+(family?.name||step.recipe)+'（'+work+'）'));
+      const flow=alchemyNode('div','','recipe-flow'),inputs=alchemyNode('div','','recipe-inputs');
+      for(const input of step.inputs||[]){
+        const tile=alchemyNode('div','','recipe-tile');tile.dataset.stockKey=input.key;
+        tile.append(ingredient(input.id,alchemyName(input.id)+' ×'+input.quantity),alchemyNode('small',stockOrigin(input.origin)+(input.origin==='planned'?'':' · '+instanceLabel(input.key,feature.alchemyResult.materials))));
+        const state=alchemyStateText(input.state);if(state)tile.append(alchemyNode('small',state));
+        inputs.append(tile);
+      }
+      const energy=alchemyNode('div','','recipe-energy');
+      energy.append(alchemyNode('strong','+ '+step.energy.spent+' 点能量'),alchemyNode('small',step.energy.before+' → '+step.energy.after+' 点'));
+      const output=alchemyNode('div','','recipe-tile recipe-output');output.append(ingredient(step.output?.id,alchemyYieldText(step.output)));
+      flow.append(inputs,energy,alchemyNode('b','→','recipe-arrow'),output);card.append(flow);
+      if(step.cooking_counts)card.append(alchemyNode('p','实际炖肉批次组合：'+Object.entries(step.cooking_counts).map(([size,count])=>size+'件一批 ×'+count).join('；'),'muted'));if(step.probability){card.append(alchemyNode('p',alchemyProbabilityText(step.probability),'muted'));alchemyTable(card,['药剂身份','治疗重抽前的初始概率'],Object.entries(step.probability.initial_probabilities_before_healing_reroll).map(([id,value])=>[alchemyName(id),value.numerator+'/'+value.denominator]));}if(step.source?.url&&/^https:\/\/github\.com\//.test(step.source.url)){const link=alchemyNode('a','官方4.0.2配方源码（GPL-3.0-or-later）');link.href=step.source.url;link.target='_blank';link.rel='noopener noreferrer';card.append(link);}root.append(card);}
   }
 
-  function alchemyShortageText(row){return (row.target?'目标 '+row.target+' · ':'')+(row.id==='energy'?'能量':feature.alchemyChoiceLabels[row.id]||alchemyName(row.id))+'：需要 '+row.required+'，可用 '+row.available+'，缺少 '+row.missing+'；'+row.reason;}
+  function alchemyShortageText(row){return (row.target?goalLabel(row.target)+' · ':'')+(row.id==='energy'?'能量':feature.alchemyChoiceLabels[row.id]||alchemyName(row.id))+'：需要 '+row.required+'，可用 '+row.available+'，缺少 '+row.missing+'；'+row.reason;}
 
   function renderAlchemyShortages(root,rows,editable=true,depth=0){
     if(depth>16)return;for(const row of rows||[]){const card=alchemyNode('div','','rule-warning');card.append(alchemyNode('p',alchemyShortageText(row)));if(row.options?.length){const label=alchemyNode('label','可选择的生产路径（每项含具体材料选择）'),select=alchemyNode('select');alchemyOptions(select,row.options.map((option,index)=>[String(index),(alchemyFamily(option.recipe)?.name||option.recipe)+' · '+alchemyChoiceText(option.choices)]),'');label.append(select);card.append(label);const button=alchemyButton('明确采用此路径并重算',()=>{if(feature.alchemyDirty)throw new Error('此生产路径来自旧条件，请先重算当前条件');captureAlchemyFields();if(feature.alchemyRaw.format!==2)throw new Error('生产路径需在目标模式中选择');const option=row.options[Number(select.value)];if(select.value===''||!option)throw new Error('请明确选择生产路径');alchemyEdit(()=>feature.alchemyRaw.chains[row.id]={recipe:option.recipe,choices:alchemyRawChoices(option.choices)});renderAlchemyEditor();return calculateAlchemy();});button.disabled=!editable;feature.alchemyProducerButtons.push(button);card.append(button);}if(row.dependency)renderAlchemyShortages(card,[row.dependency],editable,depth+1);root.append(card);}
@@ -243,16 +368,65 @@ export function createAlchemy(modules) {
 
   function alchemyCopyText(result=feature.alchemyResult){
     if(!result)return '';const lines=['炼金规划 · 官方 '+result.version+' · '+result.commit,'固定来源：'+JSON.stringify(modules.workspace.cleanStoredOrigin(feature.alchemySource))];
-    if(result.format===2){lines.push('按产出件数；目标顺序共享库存、保留与能量。',...result.targets.map(row=>'目标 '+row.key+'：'+(alchemyFamily(row.recipe)?.name||row.recipe)+'；请求 '+row.requested_quantity+' 件；预算内 '+row.planned_quantity+' 件；缺 '+row.shortfall+' 件；'+alchemyChoiceText(row.choices)),...Object.entries(result.params.chains).map(([id,row])=>'明确前置路径：'+alchemyName(id)+' ← '+(alchemyFamily(row.recipe)?.name||row.recipe)+'；'+alchemyChoiceText(row.choices)),...result.steps.flatMap(step=>[alchemyStepText(step),step.probability?alchemyProbabilityText(step.probability):'',step.source?.url||'']),...result.outputs.map(row=>'认领成品 '+row.target+'：'+alchemyYieldText(row)+'；使用前序富余 '+row.from_surplus+' 件'),...result.surplus.map(row=>'可复用富余：'+row.key+' · '+alchemyYieldText(row)),...result.shortages.map(alchemyShortageText),...result.pending_conditions.map(row=>'待确认：'+row.condition),...result.outcome_boundaries.map(row=>'结果边界：'+row.message));}
+    if(result.format===2){lines.push('按产出件数；目标顺序共享库存、保留与能量。',...result.targets.map(row=>goalLabel(row.key,result.targets)+'：'+(alchemyFamily(row.recipe)?.name||row.recipe)+'；请求 '+row.requested_quantity+' 件；预算内 '+row.planned_quantity+' 件；缺 '+row.shortfall+' 件；'+alchemyChoiceText(row.choices)),...Object.entries(result.params.chains).map(([id,row])=>'明确前置路径：'+alchemyName(id)+' ← '+(alchemyFamily(row.recipe)?.name||row.recipe)+'；'+alchemyChoiceText(row.choices)),...result.steps.flatMap(step=>[alchemyStepText(step,result.materials),step.probability?alchemyProbabilityText(step.probability):'',step.source?.url||'']),...result.outputs.map(row=>'认领成品 · '+goalLabel(row.target,result.targets)+'：'+alchemyYieldText(row)+'；使用前序富余 '+row.from_surplus+' 件'),...result.surplus.map(row=>'可复用富余：'+alchemyYieldText(row)),...result.shortages.map(alchemyShortageText),...result.pending_conditions.map(row=>'待确认：'+row.condition),...result.outcome_boundaries.map(row=>'结果边界：'+row.message));}
     else lines.push('旧方案：'+result.recipe.name+'；每批产出 '+result.recipe.quantity+' 件；请求 '+result.requested_batches+' 批；预算内 '+result.batches+' 批；最大 '+result.max_batches+' 批','产出：'+alchemyYieldText(result.output),'预算限制：'+result.limiting.map(row=>row.label+'（'+row.reason+'）').join('；'),...result.limits.map(row=>row.label+'：'+row.formula+' = '+row.max_batches+' 批'),result.recipe.source.url);
-    lines.push(...result.materials.map(row=>(row.key?row.key+' · ':'')+(row.name||alchemyName(row.id))+'：原量 '+row.quantity+' 件；保留 '+row.reserve+' 件；消耗 '+row.spent+' 件；剩余 '+row.remaining+' 件；可再用 '+row.spendable_remaining+' 件；来源 '+row.origin+(alchemyStateText(row.state)?'；'+alchemyStateText(row.state):'')),'能量：原量 '+result.energy.quantity+' 点；保留 '+result.energy.reserve+' 点；消耗 '+result.energy.spent+' 点；剩余 '+result.energy.remaining+' 点；可再用 '+result.energy.spendable_remaining+' 点；来源 '+result.energy.origin,...result.warnings,feature.alchemySavedPlan?.note?'用途 / 假设：'+feature.alchemySavedPlan.note:'');return lines.filter(Boolean).join('\n');
+    lines.push(...result.materials.map(row=>(row.key?instanceLabel(row.key,result.materials)+' · ':'')+(row.name||alchemyName(row.id))+'：原量 '+row.quantity+' 件；保留 '+row.reserve+' 件；消耗 '+row.spent+' 件；剩余 '+row.remaining+' 件；可再用 '+row.spendable_remaining+' 件；来源 '+row.origin+(alchemyStateText(row.state)?'；'+alchemyStateText(row.state):'')),'能量：原量 '+result.energy.quantity+' 点；保留 '+result.energy.reserve+' 点；消耗 '+result.energy.spent+' 点；剩余 '+result.energy.remaining+' 点；可再用 '+result.energy.spendable_remaining+' 点；来源 '+result.energy.origin,...result.warnings,feature.alchemySavedPlan?.note?'用途 / 假设：'+feature.alchemySavedPlan.note:'');return lines.filter(Boolean).join('\n');
   }
 
   function renderAlchemyResult(){
-    const root=dom.$('#alchemy-result');if(!root)return;feature.alchemyProducerButtons=[];root.replaceChildren();if(!feature.alchemyResult){root.append(alchemyNode('p','填写目标、原始库存实例、能量和最低保留，再明确计算。','muted'));dom.$('#alchemy-copy-text').textContent='';return;}const result=feature.alchemyResult,stale=alchemyNode('p','原始条件已经修改；下方仍是上次固定条件的结果，请重新计算。','rule-warning');stale.id='alchemy-stale';stale.hidden=!feature.alchemyDirty;root.append(stale,alchemyNode('h2',result.format===2?'共享账本 · '+(result.complete?'确定完成':result.within_budget?'预算内仍有待确认或随机结果':'部分目标不足'):'旧批次方案 · '+(result.within_budget?'预算内':'超出预算')));
-    if(result.format===2){alchemyTable(root,['目标与配方','要求产出（件）','预算内制作（件）','不足（件）','明确选择'],result.targets.map(row=>[row.key+' · '+(alchemyFamily(row.recipe)?.name||row.recipe),row.requested_quantity,row.planned_quantity,row.shortfall,alchemyChoiceText(row.choices)]));root.append(alchemyNode('h3','可执行的模拟制作顺序'));renderAlchemySteps(root,result.steps);if(!result.steps.length)root.append(alchemyNode('p','当前没有已满足条件的制作步骤。','muted'));if(result.requested_steps.some(row=>row.status==='pending')){const details=alchemyNode('details');details.append(alchemyNode('summary','请求的完整计划中尚不能落实的步骤'));for(const row of result.requested_steps.filter(row=>row.status==='pending'))details.append(alchemyNode('p',(alchemyFamily(row.recipe)?.name||row.recipe)+' · 要求 '+row.requested_quantity+' 件；'+row.reason));root.append(details);}root.append(alchemyNode('h3','已认领成品'));for(const row of result.outputs)root.append(alchemyNode('p','目标 '+row.target+'：'+alchemyYieldText(row)+'；已用前序富余 '+row.from_surplus+' 件'));root.append(alchemyNode('h3','仍可复用的富余'));for(const row of result.surplus)root.append(alchemyNode('p',row.key+' · '+alchemyYieldText(row)));if(!result.surplus.length)root.append(alchemyNode('p','没有未认领富余。','muted'));renderAlchemyShortages(root,result.shortages,!feature.alchemyDirty);for(const row of result.pending_conditions)root.append(alchemyNode('p','待确认 · '+row.target+'：'+row.condition,'rule-warning'));for(const row of result.outcome_boundaries)root.append(alchemyNode('p','结果边界 · '+row.target+'：'+row.message,'rule-warning'));}
-    else{root.append(alchemyNode('p',result.recipe.name+'：请求 '+result.requested_batches+' 批；预算内 '+result.batches+' 批；当前最多 '+result.max_batches+' 批。产出 '+result.output.quantity+' 件。'));alchemyTable(root,['限制','最大批次','公式'],result.limits.map(row=>[row.label,row.max_batches,row.formula]));}
-    root.append(alchemyNode('h3','原始材料账本（件）'));alchemyTable(root,['实例 / 身份','原量','最低保留','实际消耗','剩余','可再用','来源与条件'],result.materials.map(row=>[(row.key?row.key+' · ':'')+(row.name||alchemyName(row.id)),row.quantity,row.reserve,row.spent,row.remaining,row.spendable_remaining,(row.origin==='known'?'固定已知快照':'明确手填假设')+(alchemyStateText(row.state)?'；'+alchemyStateText(row.state):'')]));alchemyTable(root,['能量（点）','原量','最低保留','实际消耗','剩余','可再用'],[['同一能量预算',result.energy.quantity,result.energy.reserve,result.energy.spent,result.energy.remaining,result.energy.spendable_remaining]]);root.append(alchemyNode('p',result.warnings.join(' '),'muted'));dom.$('#alchemy-copy-text').textContent=alchemyCopyText();
+    const root=dom.$('#alchemy-result');
+    if(!root)return;
+    root.replaceChildren();feature.alchemyProducerButtons=[];
+    const result=feature.alchemyResult;
+    if(!result){
+      root.append(alchemyNode('h2','制作预览'),alchemyNode('p','填写制作目标、库存与能量后，点击「计算」查看步骤和共享账本。','muted'));
+      dom.$('#alchemy-copy-text').textContent='';return;
+    }
+    const stale=alchemyNode('p','条件已修改，下方为上次试算。','rule-warning');
+    stale.id='alchemy-stale';stale.hidden=!feature.alchemyDirty;
+    const modern=result.format===2,complete=modern?result.complete:result.within_budget;
+    const banner=alchemyNode('header','','alchemy-outcome '+(complete?'achieved':'pending'));
+    const status=modern?(complete?'确定完成':result.within_budget?'待确认或随机产出':'部分目标不足'):(complete?'预算内':'超出预算');
+    banner.append(alchemyNode('h2',(modern?'共享账本':'旧批次方案')+' · '+status),
+      alchemyNode('p',(modern?result.targets.length+' 项目标 · ':'')+'消耗 '+result.energy.spent+' 点能量，余下 '+result.energy.spendable_remaining+' 点可再用。'));
+    root.append(stale,banner);
+    if(modern){
+      renderAlchemySteps(root,result.steps);
+      if(!result.steps.length)root.append(alchemyNode('p','当前没有已满足条件的制作步骤。','muted'));
+      alchemyTable(root,['目标与配方','要求（件）','预算内（件）','不足（件）','材料选择'],result.targets.map(row=>[
+        goalLabel(row.key)+' · '+(alchemyFamily(row.recipe)?.name||row.recipe),row.requested_quantity,row.planned_quantity,row.shortfall,alchemyChoiceText(row.choices,result.materials)
+      ]),'目标产出清单');
+      const pending=result.requested_steps.filter(row=>row.status==='pending');
+      if(pending.length){
+        const details=alchemyNode('details');details.append(alchemyNode('summary','尚不能落实的步骤'));
+        for(const row of pending)details.append(alchemyNode('p',(alchemyFamily(row.recipe)?.name||row.recipe)+' · 要求 '+row.requested_quantity+' 件；'+row.reason));
+        root.append(details);
+      }
+      if(result.outputs.length||result.surplus.length){
+        const claim=alchemyNode('details');claim.append(alchemyNode('summary','已认领成品与可复用富余'));
+        for(const row of result.outputs)claim.append(alchemyNode('p',goalLabel(row.target)+' · '+alchemyYieldText(row)+'；已用前序富余 '+row.from_surplus+' 件'));
+        for(const row of result.surplus)claim.append(alchemyNode('p','可复用富余 · '+alchemyYieldText(row)));
+        root.append(claim);
+      }
+      renderAlchemyShortages(root,result.shortages,!feature.alchemyDirty);
+      for(const row of result.pending_conditions)root.append(alchemyNode('p',goalLabel(row.target)+' · 待确认 · '+row.condition,'rule-warning'));
+      for(const row of result.outcome_boundaries)root.append(alchemyNode('p',goalLabel(row.target)+' · 结果边界 · '+row.message,'rule-warning'));
+    }else{
+      root.append(alchemyNode('p',result.recipe.name+' · 请求 '+result.requested_batches+' 批，预算内 '+result.batches+' 批，最多 '+result.max_batches+' 批。产出 '+result.output.quantity+' 件。'));
+      alchemyTable(root,['限制','最大批次','公式'],result.limits.map(row=>[row.label,row.max_batches,row.formula]));
+    }
+    const balances=row=>[row.quantity,row.reserve,row.spent,row.remaining,row.spendable_remaining];
+    const materials=result.materials.map(row=>{
+      const name=ingredient(row.id,row.name||alchemyName(row.id));
+      const source=alchemyNode('small',[row.key&&instanceLabel(row.key,result.materials),stockOrigin(row.origin),alchemyStateText(row.state)].filter(Boolean).join(' · '));
+      const label=alchemyNode('div','','ledger-resource');label.append(name,source);
+      if(row.key)label.dataset.stockKey=row.key;
+      return [label,...balances(row)];
+    });
+    materials.push(['炼金能量（点）',...balances(result.energy)]);
+    alchemyTable(root,['材料（件） / 能量（点）','原量','最低保留','实际消耗','剩余','可再用'],materials,'共享材料与能量账本');
+    root.append(alchemyNode('p',result.warnings.join(' '),'muted'));
+    dom.$('#alchemy-copy-text').textContent=alchemyCopyText();
   }
 
   async function calculateAlchemy(){

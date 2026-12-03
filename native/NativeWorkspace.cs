@@ -232,12 +232,12 @@ namespace Denghuo.Native {
         protected override void OnRender(DrawingContext context) {
             double size,left,top; if(!Geometry(out size,out left,out top)) return;
             int width=(int)Data.Number(data,"width"),height=(int)Data.Number(data,"height"); var tiles=Data.Array(data,"tiles"); if(tiles.Length!=width*height) return;
-            context.DrawRectangle(UI.Background,null,new Rect(0,0,ActualWidth,ActualHeight));
+            context.DrawRectangle(UI.Well,null,new Rect(0,0,ActualWidth,ActualHeight));
             int x0=Math.Max(0,(int)Math.Floor(-left/size)),y0=Math.Max(0,(int)Math.Floor(-top/size)),x1=Math.Min(width,(int)Math.Ceiling((ActualWidth-left)/size)),y1=Math.Min(height,(int)Math.Ceiling((ActualHeight-top)/size));
-            var symbol=new Pen(UI.Brush("#29312C"),Math.Max(.7,size/10)); var art=Data.Object(data,"art"); var frames=Data.Array(art,"frames");
+            var symbol=new Pen(UI.Well,Math.Max(.7,size/10)); var art=Data.Object(data,"art"); var frames=Data.Array(art,"frames");
             for(int row=y0;row<y1;row++) for(int col=x0;col<x1;col++) {
                 int i=row*width+col,tile=Convert.ToInt32(tiles[i]); double x=left+col*size,y=top+row*size;
-                Brush brush=tile<0 ? UI.Background : tile>39 ? UI.Brush("#9175A1") : tile==17 || tile==18 ? UI.Brush("#B66F55") : tile==19 ? UI.Brush("#8C8170") : tile==29 || tile==24 ? UI.Brush("#537C86") : Stairs.Contains(tile) ? UI.Brush("#74998A") : Obstacles.Contains(tile) ? UI.Brush("#555E53") : tile==5 || tile==6 || tile==16 || tile==10 || tile==31 || tile==38 ? UI.Brush("#A18760") : tile==2 || tile==3 || tile==15 || tile==30 ? UI.Brush("#788E69") : UI.Brush("#B8BAAC");
+                Brush brush=tile<0 ? UI.Well : tile>39 ? UI.Unknown : tile==17 || tile==18 ? UI.Danger : tile==19 ? UI.Muted : tile==29 || tile==24 ? UI.Buff : Stairs.Contains(tile) ? UI.Gold : Obstacles.Contains(tile) ? UI.Strong : tile==5 || tile==6 || tile==16 || tile==10 || tile==31 || tile==38 ? UI.Glow : tile==2 || tile==3 || tile==15 || tile==30 ? UI.Heal : UI.Secondary;
                 int frame=i<frames.Length ? Convert.ToInt32(frames[i]) : -1; var sprite=TerrainFrame(frame);
                 if(frame==-2 && terrainAtlas!=null) continue;
                 var bounds=new Rect(x,y,size,size);
@@ -251,7 +251,7 @@ namespace Denghuo.Native {
                 else if(tile==29 && sprite==null) context.DrawLine(symbol,new Point(x+size*.15,y+size*.55),new Point(x+size*.75,y+size*.55));
                 else if(tile==13 && sprite==null) context.DrawLine(symbol,new Point(x+size*.2,y+size*.8),new Point(x+size*.8,y+size*.2));
                 List<Dictionary<string,object>> entries; if(markers.TryGetValue(i,out entries)) foreach(var marker in entries) {
-                    string kind=Data.Text(marker,"kind",""); var pen=new Pen(kind=="mob" ? UI.Brush("#96C8EF") : kind=="trap" ? UI.Brush("#F49C87") : UI.Gold,Math.Max(1,size*.1));
+                    string kind=Data.Text(marker,"kind",""); var pen=new Pen(kind=="mob" ? UI.Warn : kind=="trap" ? UI.Danger : UI.Gold,Math.Max(1,size*.1));
                     var icon=MarkerImage(marker);
                     if(icon!=null) { double scale=size/Math.Max(icon.PixelWidth,icon.PixelHeight),w=icon.PixelWidth*scale,h=icon.PixelHeight*scale; context.DrawImage(icon,new Rect(x+(size-w)/2,y+(size-h)/2,w,h)); }
                     else if(kind=="mob") context.DrawEllipse(null,pen,new Point(x+size*.5,y+size*.5),size*.26,size*.26);
@@ -388,7 +388,7 @@ namespace Denghuo.Native {
                 if(!button.IsEnabled) { button.Content="暂无数值资料"; button.ToolTip="可展开阅读已保存的属性与说明"; }
                 content.Children.Add(button); resultItemControls[id+"/numeric"]=button;
                 bool expanded; resultItemExpanded.TryGetValue(id,out expanded);
-                var section=UI.Section(label,content,expanded); section.Header=UI.ImageRow(label+"\n"+Data.Text(item,"location",""),Data.Object(item,"artwork"));
+                var section=UI.Section(label,content,expanded); section.Header=UI.ImageRow(label+"\n"+Data.Text(item,"location",""),Data.Object(item,"artwork"),false,true);
                 section.Expanded+=delegate { resultItemExpanded[id]=true; };
                 section.Collapsed+=delegate { resultItemExpanded[id]=false; };
                 UI.Name(section,label+" · "+Data.Text(item,"location",""));
@@ -445,7 +445,10 @@ namespace Denghuo.Native {
             for(int i=0;i<choices.Length;i++) {
                 var choice=(Dictionary<string,object>)choices[i];
                 var identity=new DockPanel { Margin=new Thickness(0,0,6,0) };
-                var picture=UI.Artwork(Data.Object(choice,"artwork"),16); DockPanel.SetDock(picture,Dock.Left); identity.Children.Add(picture);
+                string side=i==0 ? "a" : "b"; var parameters=Data.Object(data,"params");
+                bool cursed=Data.Text(parameters,"curse_"+side,"unknown")=="1";
+                long level=Data.Text(parameters,"level_known_"+side,"0")=="1" ? Data.Number(choice,"level") : 0;
+                var picture=UI.Artwork(Data.Object(choice,"artwork"),28,cursed,level); DockPanel.SetDock(picture,Dock.Left); identity.Children.Add(picture);
                 var name=UI.Text((i==0 ? "A · " : "B · ")+Data.Text(choice,"summary_name",Data.Text(choice,"name","")),13); name.FontWeight=FontWeights.SemiBold; name.VerticalAlignment=VerticalAlignment.Center; identity.Children.Add(name); identities.Children.Add(identity);
             }
             comparison.Children.Add(identities);
@@ -490,7 +493,7 @@ namespace Denghuo.Native {
                 knownResources=(int)Data.Number(d,"known_resources"); resourcePage=(int)Data.Number(d,"resource_page");
                 RenderTaskContext(); taskContext.Visibility=specs.Length>0 ? Visibility.Visible : Visibility.Collapsed;
                 if(page=="equipment") { int desired=calculated ? 0 : 1; if(output.Children.IndexOf(comparison)!=desired) { output.Children.Remove(comparison); output.Children.Insert(desired,comparison); } }
-                string text=Data.Text(d,"text",""); if(page=="alchemy" && !calculated && text=="填写条件后计算。") text=""; if(text!=articleText) { articleText=text; UI.IllustratedArticle(article,text,Data.Object(d,"artwork")); if(page=="equipment") RenderComparison(Data.Object(d,"comparison")); }
+                string text=Data.Text(d,"text",""); if(page=="alchemy" && !calculated && text=="填写条件后计算。") text=""; if(text!=articleText) { articleText=text; UI.IllustratedArticle(article,text,Data.Object(d,"artwork"),page=="inventory"); if(page=="equipment") RenderComparison(Data.Object(d,"comparison")); }
                 if(page=="backups") {
                     var summary=Data.Object(d,"backup_summary"); backupSummary.Children.Clear();
                     string heading=Data.Text(summary,"heading",""), target=Data.Text(summary,"target",""), warning=Data.Text(summary,"warning","");
@@ -505,7 +508,7 @@ namespace Denghuo.Native {
                     }
                 }
                 RenderResultDetails(Data.Array(d,"result_details"));
-                map.Render(Data.Object(d,"map")); mapLegend.Visibility=mapDetails.Visibility=map.Visibility; mapCoordinates.Text=map.Description(); var rows=Data.Array(d,"rows");  string next=new JavaScriptSerializer { MaxJsonLength=524288 }.Serialize(rows)+Data.Text(d,"selected",""); if(next!=rowSignature) { bool firstRows=rowSignature.Length==0; var priorRowFocus=Keyboard.FocusedElement; var previousRows=new Dictionary<string,Control>(rowControls); rowControls.Clear(); selector.Children.Clear(); foreach(object item in rows) { var row=(Dictionary<string,object>)item; string id=Data.Text(row,"id",""), token=Data.Text(row,"token",""); var button=UI.Button("",delegate { if(!host.Frozen) { host.Send("game_select","page",page,"id",id,"token",token); selection.IsExpanded=false; } }); string caption=Data.Text(row,"summary",Data.Text(row,"text","")); var rowBody=new DockPanel(); var chevron=UI.Text("›",17,UI.Muted); chevron.VerticalAlignment=VerticalAlignment.Center; chevron.Margin=new Thickness(6,0,0,0); DockPanel.SetDock(chevron,Dock.Right); rowBody.Children.Add(chevron); rowBody.Children.Add(UI.ImageRow(caption,Data.Object(row,"artwork"))); button.Content=rowBody; UI.Name(button,caption); button.HorizontalContentAlignment=HorizontalAlignment.Stretch; button.Margin=new Thickness(0); button.Padding=new Thickness(4,4,6,4); button.Background=id==Data.Text(d,"selected","") ? UI.Panel : Brushes.Transparent; button.BorderBrush=UI.Line; button.BorderThickness=new Thickness(0); selector.Children.Add(button); rowControls[id]=button; } host.Manager.RebindTaskFocus(page,previousRows,rowControls,this,priorRowFocus); rowSignature=next; if(firstRows && Data.Text(d,"selected","").Length>0) selection.IsExpanded=false; } selection.Visibility=rows.Length>0 ? Visibility.Visible : Visibility.Collapsed;
+                map.Render(Data.Object(d,"map")); mapLegend.Visibility=mapDetails.Visibility=map.Visibility; mapCoordinates.Text=map.Description(); var rows=Data.Array(d,"rows");  string next=new JavaScriptSerializer { MaxJsonLength=524288 }.Serialize(rows)+Data.Text(d,"selected",""); if(next!=rowSignature) { bool firstRows=rowSignature.Length==0; var priorRowFocus=Keyboard.FocusedElement; var previousRows=new Dictionary<string,Control>(rowControls); rowControls.Clear(); selector.Children.Clear(); foreach(object item in rows) { var row=(Dictionary<string,object>)item; string id=Data.Text(row,"id",""), token=Data.Text(row,"token",""); var button=UI.Button("",delegate { if(!host.Frozen) { host.Send("game_select","page",page,"id",id,"token",token); selection.IsExpanded=false; } }); string caption=Data.Text(row,"summary",Data.Text(row,"text","")); var rowBody=new DockPanel(); var chevron=UI.Text("›",17,UI.Muted); chevron.VerticalAlignment=VerticalAlignment.Center; chevron.Margin=new Thickness(6,0,0,0); DockPanel.SetDock(chevron,Dock.Right); rowBody.Children.Add(chevron); rowBody.Children.Add(UI.ImageRow(caption,Data.Object(row,"artwork"),false,page=="inventory")); button.Content=rowBody; UI.Name(button,caption); button.HorizontalContentAlignment=HorizontalAlignment.Stretch; button.Margin=new Thickness(0); button.Padding=new Thickness(4,4,6,4); button.Background=id==Data.Text(d,"selected","") ? UI.Panel : Brushes.Transparent; button.BorderBrush=UI.Line; button.BorderThickness=new Thickness(0); selector.Children.Add(button); rowControls[id]=button; } host.Manager.RebindTaskFocus(page,previousRows,rowControls,this,priorRowFocus); rowSignature=next; if(firstRows && Data.Text(d,"selected","").Length>0) selection.IsExpanded=false; } selection.Visibility=rows.Length>0 ? Visibility.Visible : Visibility.Collapsed;
                 notice.Text=Data.Text(d,"notice",""); if(notice.Text.Length==0 && Dirty && specs.Length>0) notice.Text=calculated ? "有未保存的修改" : "条件已修改，待重新计算"; notice.Visibility=notice.Text.Length>0 ? Visibility.Visible : Visibility.Collapsed; if(receipt!=null) { receipt.Visibility=receiptBrief.Visibility=notice.Visibility; receiptBrief.Text=Data.Text(d,"notice_brief","操作回执"); }
                 string nextActions=new JavaScriptSerializer().Serialize(Data.Array(d,"actions"))+"/"+(Data.Text(d,"selected","").Length>0);
                 if(nextActions!=actionSignature) { var priorFocus=Keyboard.FocusedElement; var previousControls=new Dictionary<string,Control>(actionControls); actions.Children.Clear(); if(inventoryReveal!=null) { taskHeader.Children.Remove(inventoryReveal); inventoryReveal=null; } actionControls.Clear(); var extras=new List<MenuItem>(); Button more=null;

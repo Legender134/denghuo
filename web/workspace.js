@@ -99,7 +99,9 @@ export function createWorkspace(modules) {
       const contextual=target.id==='library-current';
       const note=[row.numeric_status==='legacy'?'已从当前版本移除':null,...(contextual?[context.level_unknown?'等级未知':context.level_origin==='revealed'?'已主动揭示':null,context.mode==='manual'?'手填条件':null]:[])].filter(Boolean).join(' · ');
       button.innerHTML=compact?`${modules.references.referenceImageHTML(identity,name)}<span class="library-entry-text"><strong class="reference-name">${escapeHTML(name)}</strong>${row.display_hint?`<span class="library-entry-hint">${escapeHTML(row.display_hint)}</span>`:''}${note?`<span class="library-entry-note">${escapeHTML(note)}</span>`:''}</span>`:`<span><strong>${modules.references.referenceNameHTML(identity,name)}</strong><small>${escapeHTML(context.source_label||row.type_label||row.category||'资料参考')}${row.opened?' · '+escapeHTML(dom.fmtTime(row.opened)):''}</small>${context.conditions?`<small>${escapeHTML(Array.isArray(context.conditions)?context.conditions.join('；'):context.conditions)}</small>`:''}</span><span aria-hidden="true">→</span>`;
-      button.addEventListener('click',()=>modules.app.showReference({...row,id:identity},store.state?.catalog_version));modules.references.bindReferencePreview(button,{...row,id:identity},{params:context.params||{}});target.append(button);
+      const selected=modules.app.detailLibraryReturn;
+      if(compact&&selected?.container===target.id&&selected.key===button.dataset.referenceKey&&dom.$('#detail-dialog')?.open)button.setAttribute('aria-current','true');
+      button.addEventListener('click',()=>modules.app.showReference({...row,id:identity},store.state?.catalog_version,button));modules.references.bindReferencePreview(button,{...row,id:identity},{params:context.params||{}});target.append(button);
       if(focused&&button.dataset.referenceKey===focused)button.focus({preventScroll:true});
     }
   }

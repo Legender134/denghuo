@@ -14,7 +14,8 @@ from .play_state import SnapshotNotices, place, source_label, risk_summary
 from .quick_reference import detail_text, peek_reference
 from .windows import WindowsDisplay
 
-BG, FG, GOLD, KEY = '#202a21', '#e7edde', '#dec38c', '#010203'
+BG, FG, GOLD, KEY = '#171C1F', '#ECEAE4', '#E8B25C', '#010203'
+DANGER, WARN = '#F06A62', '#F2A458'
 
 
 class FloatingCard:
@@ -56,7 +57,7 @@ class FloatingCard:
                 label.pack_forget()
                 if not text:
                     continue
-                color = '#ffd6c5' if index == 0 and severity == 'critical' else GOLD if index == 0 else FG
+                color = {'critical': DANGER, 'warning': WARN}.get(severity, GOLD) if index == 0 else FG
                 label.configure(text=text, fg=color, wraplength=max(100, width - 2 * padding),
                                 font=('Microsoft YaHei UI', -round((19 if index != 2 else 17) * scale),
                                       'bold' if index == 0 else 'normal'))
