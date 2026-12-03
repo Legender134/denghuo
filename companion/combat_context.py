@@ -96,6 +96,7 @@ def ordinary_metrics(values, raw, side, level, strength):
     if raw.get('combat_model') != MODEL:
         return []
     from .engine import strength_requirement
+    from .rules import Range
     from .values import metric
     identity = raw['id_' + side]
     entry = next(e for e in values.catalog.entries if e['id'] == identity)
@@ -111,20 +112,20 @@ def ordinary_metrics(values, raw, side, level, strength):
     force, furor, accuracy = [ring_effect(scene, 'items.rings.ringof' + name) for name in ('force', 'furor', 'accuracy')]
     boundary = '普通持械近战；含力量不足、强化及所列武力/狂怒/精准戒指；不含附魔、诅咒效果、剑舞、拳击架势、偷袭、其他天赋状态或目标特殊结算'
     rows = []
-    def resolved(label, effect, unit, transform=lambda value: value):
+    def resolved(key, label, effect, unit, transform=lambda value: value):
         rows.append(metric(label, transform(effect['value']) if effect['value'] is not None else '待确认', unit,
-                           boundary + '；' + ('待确认：' + '、'.join(effect['missing']) if effect['missing'] else effect['source'])))
-    resolved('普通近战武力加值', force, 'HP')
-    resolved('普通近战精准戒指倍率', accuracy, '倍', lambda value: f(math.pow(f(1.3), value)))
+                           boundary + '；' + ('待确认：' + '、'.join(effect['missing']) if effect['missing'] else effect['source']), metric_id=key))
+    resolved('melee_force_bonus', '普通近战武力加值', force, 'HP')
+    resolved('melee_ring_accuracy', '普通近战精准戒指倍率', accuracy, '倍', lambda value: f(math.pow(f(1.3), value)))
     speed = None if furor['value'] is None else f(math.pow(1.09051, furor['value']))
     base_delay = f(f(constants.get('DLY', 1)) * f(delay_factor))
     if deficit:
         base_delay = f(base_delay * math.pow(1.2, deficit))
     delay = None if speed is None else f(base_delay * f(f(1) / speed))
-    resolved('普通近战攻击耗时', furor, '回合', lambda _: delay)
+    resolved('melee_attack_delay', '普通近战攻击耗时', furor, '回合', lambda _: delay)
     damage = None if force['value'] is None else (max(0, low + force['value']), max(0, high + extra + force['value']))
-    rows.append(metric('普通近战命中前伤害范围', '待确认' if damage is None else f'{damage[0]}–{damage[1]}', 'HP',
-                       boundary + '；包括0到额外力量上限；范围端点不表示等概率或平均伤害'))
+    rows.append(metric('普通近战命中前伤害范围', '待确认' if damage is None else Range(*damage), 'HP',
+                       boundary + '；包括0到额外力量上限；范围端点不表示等概率或平均伤害', metric_id='melee_damage_range'))
     target = raw.get('target_context')
     if target:
         condition = '手填目标「' + target['name'] + '」；' + boundary
@@ -134,9 +135,9 @@ def ordinary_metrics(values, raw, side, level, strength):
             weapon_factor = f(f(constants.get('ACC', 1)) / math.pow(1.5, deficit))
             # Hero multiplies and rounds floats, then clamps to at least 1.
             attack = max(1, min(2147483647, math.floor(f(f(target['base_accuracy'] * multiplier) * weapon_factor) + .5)))
-        rows.append(metric('目标模型有效命中', attack if attack is not None else '待确认', '点', condition + '；基础命中为未乘武器/戒指的手填attackSkill，不由英雄等级推断'))
+        rows.append(metric('目标模型有效命中', attack if attack is not None else '待确认', '点', condition + '；基础命中为未乘武器/戒指的手填attackSkill，不由英雄等级推断', metric_id='target_attack_skill'))
         chance = None if attack is None or target['evasion'] is None else 100 * hit_probability(attack, target['evasion'])
-        rows.append(metric('目标模型命中率参考', chance if chance is not None else '待确认', '%', condition + '；普通独立均匀抽样的连续解析参考；百万闪避优先视为必闪，百万命中视为必中；不预测具体下一击'))
+        rows.append(metric('目标模型命中率参考', chance if chance is not None else '待确认', '%', condition + '；普通独立均匀抽样的连续解析参考；百万闪避优先视为必闪，百万命中视为必中；不预测具体下一击', metric_id='target_hit_chance'))
         after = None if damage is None or target['dr_min'] is None or target['dr_max'] is None else (max(0, damage[0] - target['dr_max']), max(0, damage[1] - target['dr_min']))
-        rows.append(metric('目标模型命中后扣血范围', '待确认' if after is None else f'{after[0]}–{after[1]}', 'HP', condition + '；仅以手填DR上下限相减并归零，不含防御触发、抗性或易伤；不推算平均DPS或击杀回合'))
+        rows.append(metric('目标模型命中后扣血范围', '待确认' if after is None else Range(*after), 'HP', condition + '；仅以手填DR上下限相减并归零，不含防御触发、抗性或易伤；不推算平均DPS或击杀回合', metric_id='target_damage_range'))
     return rows

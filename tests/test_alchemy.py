@@ -105,7 +105,7 @@ class AlchemyTests(unittest.TestCase):
 
     def test_snapshot_import_excludes_unknown_unavailable_and_other_versions(self):
         snap = {'settings': {'mode': 'save'}, 'modified': 1700000000, 'active_slot': 2,
-                'data': {'version': VERSION_CODE, 'energy': 17.0, 'items': [
+                'data': {'version': VERSION_CODE, 'energy': 17, 'items': [
                     {'key': HEALING, 'quantity': 2, 'known': True, 'available': True},
                     {'key': HEALING, 'quantity': 3, 'known': True, 'available': True},
                     {'key': HEALING, 'quantity': 40, 'known': False, 'available': True},

@@ -2,7 +2,7 @@
 import unittest
 from unittest.mock import patch
 
-import test_service_liveness as fixtures
+from tests import test_service_liveness as fixtures
 
 
 class WorkspaceLivenessTests(unittest.TestCase):

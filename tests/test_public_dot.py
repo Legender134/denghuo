@@ -10,16 +10,7 @@ import struct
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
-
-ROOT = Path(__file__).resolve().parents[1]
-RUN = Path(os.environ.get('DOT_TEST_RUN') or tempfile.mkdtemp(prefix='lamp-public-dot-'))
-if not RUN.is_absolute():
-    raise RuntimeError('DOT_TEST_RUN must be an explicit absolute synthetic fixture path')
-RUN.mkdir(parents=True, exist_ok=True)
-# Before any product-module import, including paths/service defaults.
-os.environ['APPDATA'] = str(RUN / 'appdata')
-os.environ['LOCALAPPDATA'] = str(RUN / 'localappdata')
+from unittest.mock import Mock, patch
 
 from companion.decisions import context_actions
 from companion.engine import Catalog, PREFIX, public_dot
@@ -52,6 +43,16 @@ def official_corrosion(damage, left, depth):
 class PublicDotTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        temporary = tempfile.TemporaryDirectory(prefix='lamp-public-dot-')
+        cls.addClassCleanup(temporary.cleanup)
+        cls.base = Path(temporary.name)
+        cls.evidence_dir = Path(os.environ.get('DOT_TEST_RUN') or cls.base)
+        if not cls.evidence_dir.is_absolute():
+            raise ValueError('DOT_TEST_RUN must be an explicit absolute synthetic fixture path')
+        cls.evidence_dir.mkdir(parents=True, exist_ok=True)
+        profile = patch.dict(os.environ, {'APPDATA': str(cls.base/'appdata'), 'LOCALAPPDATA': str(cls.base/'localappdata')})
+        profile.start()
+        cls.addClassCleanup(profile.stop)
         cls.catalog = Catalog()
         cls.values = PlayerValues(NumericRules(cls.catalog))
 
@@ -116,7 +117,9 @@ class PublicDotTests(unittest.TestCase):
                 self.values.detail(CORROSION, {**bad, 'corrosion_public': 1})
 
     def synthetic_session(self, corrosion=None, deferred=30):
-        directory = Path(tempfile.mkdtemp(prefix='case-', dir=RUN))
+        temporary = tempfile.TemporaryDirectory(prefix='case-', dir=self.base)
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
         saves = directory / 'synthetic-saves'
         slot = saves / 'game1'
         slot.mkdir(parents=True)
@@ -137,13 +140,13 @@ class PublicDotTests(unittest.TestCase):
         session.refresh()
         self.assertFalse(session.snapshot().get('error'), session.snapshot().get('error'))
         self.addCleanup(session.stop.set)
-        # Originals and active synthetic inputs remain retained; no cleanup/deletion.
+        # Verify both originals before the fixture is removed.
         self.addCleanup(lambda: self.assertEqual(original.read_bytes(), raw))
         self.addCleanup(lambda: self.assertEqual(active.read_bytes(), raw))
-        return session, directory
+        return session
 
     def test_valid_save_current_risk_native_context_and_plan_roundtrip(self):
-        session, directory = self.synthetic_session()
+        session = self.synthetic_session()
         snapshot = session.snapshot()
         current = {row['id']: row['lookup_context'] for row in session.workspace_status()['current']}
         contexts = []
@@ -171,12 +174,11 @@ class PublicDotTests(unittest.TestCase):
             ref = next(row for row in references if row['entry'] == identity)
             self.assertEqual(ref['params'][field], current[identity]['params'][field])
             self.assertIn(field, ref['field_origins'])
-        evidence = {'snapshot': snapshot, 'current': contexts, 'risk_references': references,
-                    'retained_directory': str(directory)}
-        (RUN / 'public-dot-workflow.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
+        evidence = {'snapshot': snapshot, 'current': contexts, 'risk_references': references}
+        (self.evidence_dir / 'public-dot-workflow.json').write_text(json.dumps(evidence, ensure_ascii=False, indent=2)+'\n', encoding='utf-8')
 
     def test_presence_only_save_does_not_fill_missing_state_values(self):
-        session, _ = self.synthetic_session(corrosion={})
+        session = self.synthetic_session(corrosion={})
         context = next(row['lookup_context'] for row in session.workspace_status()['current'] if row['id'] == CORROSION)
         self.assertNotIn('power', context['params'])
         self.assertNotIn('remaining_turns', context['params'])
@@ -184,7 +186,7 @@ class PublicDotTests(unittest.TestCase):
         self.assertEqual(page['missing_inputs'], ['power', 'remaining_turns'])
 
     def test_native_controller_latest_undo_save_reopen_and_payload_bound(self):
-        session, _ = self.synthetic_session()
+        session = self.synthetic_session()
         host = SimpleNamespace(command=Mock(), revision=0)
         worker = SimpleNamespace(ticket=0, args=None)
         def request(kind, *args):
@@ -228,7 +230,7 @@ class PublicDotTests(unittest.TestCase):
         size = len((json.dumps({'version': 1, 'session': 'synthetic', 'request': 1, 'revision': 1,
                                'action': 'lookup_state', **payload}, ensure_ascii=False)+'\n').encode())
         self.assertLess(size, MAX_LINE)
-        (RUN / 'native-dot-payload.json').write_text(json.dumps({'bytes': size, 'max_line': MAX_LINE,
+        (self.evidence_dir / 'native-dot-payload.json').write_text(json.dumps({'bytes': size, 'max_line': MAX_LINE,
             'rows': len(lookup.rendered['blocks'][-1]['rows'])})+'\n', encoding='utf-8')
 
 

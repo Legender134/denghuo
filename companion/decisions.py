@@ -281,16 +281,23 @@ def context_actions(session,snapshot):
 
 
 def explain_comparison(result):
-    explanations = []
-    for marker,choice in zip(('A','B'),result['choices']):
-        current,upgraded = choice['current'],choice['upgraded']
-        deficit = int(current.get('力量缺口','0'))
-        branches = choice.get('upgrade_branches') or [{'metrics': upgraded}]
-        outcomes = [branch['metrics'] for branch in branches]
-        deficits = [int(row.get('力量缺口', '0')) for row in outcomes]
-        least, most = min(deficits), max(deficits)
-        strength = ('按所填有效力量，目前差 '+str(deficit)+' 点。' if deficit else '按所填有效力量，当前达到力量需求。')
-        if deficit and not most:
+    from .values_investment import metric_raw, phase_changes
+    explanations, current_deficits = [], []
+    for marker, choice in zip(('A', 'B'), result['choices']):
+        current, upgraded = choice['current_metrics'], choice['upgraded_metrics']
+        deficit = metric_raw(current, 'strength_deficit')
+        current_deficits.append(deficit)
+        branches = choice.get('upgrade_branches') or [{'metric_rows': upgraded}]
+        outcomes = [branch['metric_rows'] for branch in branches]
+        deficits = [metric_raw(rows, 'strength_deficit') for rows in outcomes]
+        needs = [metric_raw(rows, 'strength_requirement') for rows in outcomes]
+        requirement = metric_raw(current, 'strength_requirement')
+        least, most = (min(deficits), max(deficits)) if None not in deficits else (None, None)
+        strength = ('当前力量缺口尚未确认。' if deficit is None else
+                    f'按所填有效力量，目前差 {deficit} 点。' if deficit else '按所填有效力量，当前达到力量需求。')
+        if deficit is None or least is None or requirement is None or None in needs:
+            threshold = '升级后的力量门槛尚未确认。'
+        elif deficit and not most:
             threshold = '升级一次的所有可达结果均可跨过力量门槛。'
         elif not deficit and most:
             threshold = f'升级一次可能使力量需求升高，部分结果会出现 {most} 点力量缺口。'
@@ -302,27 +309,29 @@ def explain_comparison(result):
             threshold = f'升级一次后力量缺口降到 {most} 点，仍需核对惩罚。'
         elif most > deficit:
             threshold = f'升级一次后力量缺口增至 {most} 点，仍需核对惩罚。'
-        elif all(current.get('力量需求') == row.get('力量需求') for row in outcomes):
+        elif all(requirement == need for need in needs):
             threshold = '升级一次不会降低力量需求。'
-        elif len({row.get('力量需求') for row in outcomes}) > 1:
+        elif len(set(needs)) > 1:
             threshold = '升级后的力量需求取决于实际结果，不能保证降低；具体分支见下列数值。'
         else:
             threshold = '升级一次降低力量需求；具体增益见下列变化。'
-        effects = []
-        for label in ('命中倍率','攻击耗时','移动速度倍率','护甲闪避惩罚倍率'):
-            if label in current:
-                effects.append(f'{label} {current[label]} → {upgraded[label]}')
-        from .values_investment import phase_changes
-        gains = [row for row in phase_changes(choice['current_metrics'],choice['upgraded_metrics']) if row['before'] != row['after']]
+        after = {row['id']: row for row in upgraded if 'id' in row}
+        effects = [f"{row['label']} {row['value']} → {after[row['id']]['value']}" for row in current
+                   if row.get('id') in ('accuracy_multiplier', 'attack_delay', 'move_speed_multiplier', 'armor_evasion_multiplier')
+                   and row['id'] in after]
+        gains = [row for row in phase_changes(current, upgraded)
+                 if row['raw'][0] != row['raw'][1] or row['before'] != row['after']]
         timing = '；'.join(effects)
-        if any(row != upgraded for row in outcomes):
+        if any(any(row.get('raw') != after[row['id']].get('raw') for row in rows if row.get('id') in after)
+               for rows in outcomes):
             timing = '以下变化仅按' + branches[0]['condition'] + '：' + timing
         explanations.append({'choice':marker,'name':choice['name'],'summary':strength+threshold,
                              'timing_and_accuracy':timing,'upgrade_changes':gains})
-    a,b=result['choices']
-    deficit_a=int(a['current'].get('力量缺口','0'));deficit_b=int(b['current'].get('力量缺口','0'))
+    deficit_a, deficit_b = current_deficits
     tradeoff='两件均达到所填力量需求；请结合伤害范围、防御、耗时和实际特殊效果取舍。'
-    if deficit_a!=deficit_b:
+    if None in current_deficits:
+        tradeoff = '力量缺口尚未确认，请先核对总力量与装备需求。'
+    elif deficit_a!=deficit_b:
         tradeoff=f"{'A' if deficit_a<deficit_b else 'B'} 的当前力量缺口较小；力量不足会改变命中、耗时或防御，不能只比较基础伤害。"
     elif deficit_a:
         tradeoff='两件都有力量缺口；先核对总力量，再比较命中、速度与防御的惩罚。'
@@ -355,8 +364,8 @@ def add_food_context(session, data, kind, entry, option, known_available):
         if potion == 'potionofhealing' and '药水恐惧' in data.get('challenges', []):
             option['restriction'] += ('；' if option['restriction'] else '') + '药水恐惧挑战：治疗果实的药剂效果不恢复生命，改为中毒'
     details = session.values.detail(entry)
-    cells = {row['label']:row for block in details['blocks'] for row in block.get('values',[])}
-    option['values'] = [dict(cells[label]) for label in ('恢复饱食','进食耗时') if label in cells]
+    cells = {row['id']: row for block in details['blocks'] for row in block.get('values', ()) if 'id' in row}
+    option['values'] = [dict(cells[key]) for key in ('nutrition', 'eat_delay') if key in cells]
     option['note'] = '普通进食基础耗时3回合，相关进食天赋可能缩短至1回合；进食期间敌人仍会行动。先处理眼前威胁，再核对食物。'
     if kind == 'Pasty':
         option['note'] += '馅饼节庆外观可能改变单次饱食量与附加效果，此处450点为普通馅饼参考。'
@@ -372,11 +381,10 @@ def add_food_context(session, data, kind, entry, option, known_available):
             option['note'] += '以下饱食和耗时仅适用于主动进食，不表示应当吃下，也不是投掷数值。'
     elif kind in ('FrozenCarpaccio','PhantomMeat'):
         option['note'] += '实际效果还取决于烹饪/冷冻/灵肉等特殊分支，请核对该物品说明。'
-    nutrition = cells.get('恢复饱食',{}).get('value')
-    if nutrition is None:
+    amount = cells.get('nutrition', {}).get('raw')
+    if amount is None:
         option['calculation_missing'] = '此食物没有已核对的固定饱食量；请查独立说明。'
         return
-    amount = float(nutrition)
     modifiers = []
     if '饥饿游戏' in data.get('challenges',[]):
         amount /= 3
@@ -395,8 +403,8 @@ def add_food_context(session, data, kind, entry, option, known_available):
                   'FrozenCarpaccio': '冷冻附加效果另计', 'PhantomMeat': '灵肉特殊效果另计'}
         note = '；'.join([*modifiers, *([limits[kind]] if kind in limits else []), '非即时回血；进食时敌人仍会行动'])
         primary = [metric('每份参考饱食', amount, '点')]
-        if '进食耗时' in cells:
-            primary.append({**cells['进食耗时'], 'label': '基础进食耗时', 'condition': '进食天赋可能缩短至1回合'})
+        if 'eat_delay' in cells:
+            primary.append({**cells['eat_delay'], 'label': '基础进食耗时', 'condition': '进食天赋可能缩短至1回合'})
         option['food_reference'] = {'title': '捕获条件下的进食参考', 'primary_values': primary, 'summary_note': note}
     hunger = data['hero'].get('hunger')
     if isinstance(hunger,(int,float)) and not isinstance(hunger,bool) and kind not in ('Pasty','Blandfruit'):

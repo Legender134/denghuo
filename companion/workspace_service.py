@@ -5,6 +5,7 @@ from pathlib import Path
 
 from .decisions import public_context, source, healing_context, dot_context, dot_origins
 from .public_skills import skill_context
+from .play_state import SettingsConflict
 
 COMMON = ('items.potions.potionofhealing', 'items.waterskin', 'items.scrolls.scrollofupgrade',
           'items.scrolls.scrollofidentify', 'items.scrolls.scrollofremovecurse')
@@ -14,7 +15,7 @@ def workspace_status(session):
     from .alchemy import status as alchemy_status
     stored = session.knowledge.status()
     snap = session.snapshot()
-    entries = {row['id']: row for row in session.catalog.entries}
+    entries = session.catalog.entry_index
     context = public_context(snap)
     provenance = source(snap)
     # This transient stamp stays in memory and is never written into a saved plan.
@@ -113,7 +114,7 @@ def workspace_status(session):
             'recent': [{**entries[row['entry']], 'opened': row['opened']} for row in stored['recent']
                        if row['entry'] in entries],
             'current': current, 'common': [entries[identity] for identity in COMMON if identity in entries],
-            'revision': session.knowledge.generation, 'alchemy': alchemy_status(session),
+            'revision': session.knowledge.generation, 'alchemy': alchemy_status(session, snap),
             'character_scene': {'current': data.get('character_scene'), 'source': provenance, 'stamp': stamp}}
 
 
@@ -146,8 +147,14 @@ def workspace_action(session, payload):
     if action in ('remember', 'favorite'):
         entry = payload.get('entry')
         removing = action=='favorite' and payload.get('enabled') is False
-        if not removing and entry not in session.rules.entries and ('com.shatteredpixel.shatteredpixeldungeon.' + str(entry)) not in session.rules.classes:
+        if not isinstance(entry, str):
             raise ValueError('资料条目尚未收录')
+        if not removing and entry not in session.catalog.entry_index:
+            allowed = session.catalog.numeric_class_ids
+            known = (entry in allowed if allowed is not None else
+                     'com.shatteredpixel.shatteredpixeldungeon.' + entry in session.rules.classes)
+            if not known:
+                raise ValueError('资料条目尚未收录')
         if action == 'remember':
             store.remember(entry)
         else:
@@ -202,9 +209,9 @@ def reload_play(session, payload):
         raise ValueError('重新读取游玩设置请求格式不正确')
     prefs = session.play_preferences
     with prefs.lock:
-        if payload['revision'] != prefs.generation:
-            raise ValueError('另一窗口刚修改配置，请先查看当前已保存设置再重新读取')
-        prefs.reload()
+        if prefs.generation != payload['revision']:
+            raise SettingsConflict('另一窗口刚修改配置，请先查看当前已保存设置再重新读取')
+        prefs.reload(expected_generation=payload['revision'])
         result = play_status(session)
     if session.manager_available:
         session.manager_commands.put(('play_settings_changed', result['revision']))

@@ -406,7 +406,7 @@ class NumericRules:
         short = key_for(row)
         chain = {key_for(r) for r in self.chain(identity)}
         levels = sorted(set([*range(11), selected_level]))
-        fields = [{"label": label, "value": display(constants[name])} for name, label in FIELD_LABELS.items()
+        fields = [{"label": label, "value": display(constants[name]), "raw": constants[name]} for name, label in FIELD_LABELS.items()
                   if name in constants and (short.startswith("actors.mobs.") or name == "tier")]
         if fields:
             result.append({"title": "基础属性", "note": "未计入挑战、精英、飞升、天赋或临时状态的修正。",
@@ -423,13 +423,15 @@ class NumericRules:
                 extra.append({"label": label, "value": display(constants[name])})
         if extra:
             result.append({"title": "基础时间与资源数值", "note": "来自属性与常量；特定挑战、天赋或状态可以改变实际效果。时间按游戏时间单位。", "values": extra})
-        columns, values = [], []
+        columns, values, selected = [], [], {}
         methods = ("min", "max") if "items.weapon.weapon" in chain or "items.wands.damagewand" in chain else ()
         for name in methods:
             try:
                 calculated = [self.calculate(identity, name, [lvl], lvl) for lvl in levels]
                 if short in MISSILE_PUBLIC_TYPES:
                     calculated = [max(0,value) for value in calculated]
+                value = calculated[levels.index(selected_level)]
+                selected['damage_' + name] = [value.low, value.high] if isinstance(value, Range) else value
                 calculated = [display(value) for value in calculated]
                 columns.append(LABELS[name])
                 values.append(calculated)
@@ -437,26 +439,34 @@ class NumericRules:
                 pass
         if columns:
             result.append({"title": "装备等级数值表", "note": "L 为有效等级；基础伤害，未加其他修正。范围端点不代表等概率。",
-                           "columns": ["L", *columns],
+                           "columns": ["L", *columns], "selected_metrics": selected,
                            "rows": [[str(lvl), *(v[index] for v in values)] for index, lvl in enumerate(levels)]})
         if short == "items.wands.wandoffireblast":
+            def by_charge(level):
+                return [[charge*(1+level), charge*(2*charge+2*level)] for charge in (1, 2, 3)]
             result.append({"title": "焰浪法杖：按实际消耗充能分开计算", "note": "L 为有效等级；当前可用充能决定 C。未加天赋或目标抗性。",
                            "columns": ["L", "C=1 伤害", "C=2 伤害", "C=3 伤害"],
-                           "rows": [[str(l), f"{1+l}–{2+2*l}", f"{2*(1+l)}–{2*(4+2*l)}", f"{3*(1+l)}–{3*(6+2*l)}"] for l in levels]})
+                           "selected_metrics": {"fireblast_damage_by_charge": by_charge(selected_level)},
+                           "rows": [[str(l), *(f"{low}–{high}" for low, high in by_charge(l))] for l in levels]})
         tier = constants.get("tier")
         from .engine import strength_requirement
         from .values_decisions import armor_ranges
         if "items.armor.armor" in chain and isinstance(tier, int) and "items.armor.classarmor" not in chain:
-            result.append({"title": "护甲基础减伤", "note": "无强化符石及刻印修正；负等级按装备基础规则计算，力量需求按非负等级。信念护体列单独计算。力量未使用精通药剂。",
+            low, high, faith = armor_ranges(tier, selected_level)
+            result.append({"title": "护甲基础减伤", "selected_metrics": {
+                               "armor_defense": [low, high], "faith_defense": [0, faith],
+                               "strength_requirement": strength_requirement(tier, selected_level)}, "note": "无强化符石及刻印修正；负等级按装备基础规则计算，力量需求按非负等级。信念护体列单独计算。力量未使用精通药剂。",
                            "columns": ["L", "常规减伤", "信念护体", "力量需求"],
                            "rows": [[str(l), f"{armor_ranges(tier,l)[0]}–{armor_ranges(tier,l)[1]}", f"0–{armor_ranges(tier,l)[2]}", str(strength_requirement(tier,l))] for l in levels]})
         if "items.weapon.melee.meleeweapon" in chain and isinstance(tier, int):
             strength_tier = 6 if short == "items.weapon.melee.greataxe" else tier
-            result.append({"title": "力量需求", "note": "有效等级 L，未使用精通药剂；已使用时再减 2。巨斧有单独需求规则。",
+            result.append({"title": "力量需求", "selected_metrics": {"strength_requirement": strength_requirement(strength_tier, selected_level)},
+                           "note": "有效等级 L，未使用精通药剂；已使用时再减 2。巨斧有单独需求规则。",
                            "columns": ["L", "力量"], "rows": [[str(l), str(strength_requirement(strength_tier,l))] for l in levels]})
         if short in MISSILE_PUBLIC_TYPES:
             from .engine import missile_strength_requirement
-            result.append({"title": "力量需求", "note": "普通投掷武器比同阶普通武器少需1点力量；负等级按+0需求。未使用精通药剂，使用后再减2。",
+            result.append({"title": "力量需求", "selected_metrics": {"strength_requirement": missile_strength_requirement(MISSILE_PUBLIC_TYPES[short][0], selected_level)},
+                           "note": "普通投掷武器比同阶普通武器少需1点力量；负等级按+0需求。未使用精通药剂，使用后再减2。",
                            "columns": ["L", "力量"], "rows": [[str(l), str(missile_strength_requirement(MISSILE_PUBLIC_TYPES[short][0],l))] for l in levels]})
         if short.startswith("items.rings.ringof"):
             from .game_math import ring_multiplier

@@ -105,19 +105,17 @@ class SpecialEnemyReferenceTests(unittest.TestCase):
                 'data':{'depth':4, 'branch':0, 'version':922, 'challenges_mask':0,
                         'challenges_known':True, 'hero':{'level':5, 'hp':20, 'ht':30}}}
         result = owner.floor_state(snap)
-        def descendants(nodes):
-            for node in nodes:
-                yield node
-                yield from descendants(node.get('children', []))
-        nodes = list(descendants(result['nodes']))
+        from companion.floor_guide import floor_encounters
+        guide = floor_encounters({'depth':4, 'branch':0, 'version':922, 'challenges':0}, self.values.catalog)
+        rows = {row['id'] for row in guide['rows']}
         for name in ('gnollexile', 'goldenmimic', 'ebonymimic', 'crystalmimic'):
-            node = next(node for node in nodes if node['id'] == 'actors.mobs.' + name)
-            details = list(descendants(node['children']))
-            self.assertTrue(any(row['text'] == '特殊攻击与机制' for row in details))
+            self.assertIn('actors.mobs.' + name, rows)
+            titles = {block['title'] for block in self.detail(name)['blocks']}
+            self.assertIn('特殊攻击与机制', titles)
             if name != 'gnollexile':
-                self.assertTrue(any(row['text'] == '生成奖励与质量' for row in details))
-            self.assertFalse(node.get('expanded', False))
-        self.assertNotIn('hidden-mobs', {node['id'] for node in nodes})
+                self.assertIn('生成奖励与质量', titles)
+        self.assertEqual([node['id'] for node in result['nodes']], ['hidden'])
+        self.assertFalse(result['revealed'])
         self.assertEqual(owner._floor_item_references, {})
 
 

@@ -221,11 +221,11 @@ class OblivionLootTests(unittest.TestCase):
 
 class OblivionPlanWorkflowTests(unittest.TestCase):
     def test_native_form_fixed_reopen_and_export_import_retain_manual_loot_conditions(self):
-        # Test runners isolate APPDATA/LOCALAPPDATA before imports. Every
-        # Session also starts from an explicit synthetic save_root in its file.
         from companion.native_workspace import NumericLookup
         from companion.service import Session
-        directory = Path(tempfile.mkdtemp(prefix='lamp-oblivion-plan-'))
+        temporary = tempfile.TemporaryDirectory(prefix='lamp-oblivion-plan-')
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
         save_root = directory/'synthetic-saves'
         save_root.mkdir()
         marker = save_root/'unrelated.bin'

@@ -86,21 +86,23 @@ def add_operation_values(identity, p, result, requested):
             '普通持武器状态；不含精通药剂、拳击架势、天赋与其他修正。力量不足会降低防御。'))
 
 
+def base_equipment_rows(values, identity, level, tier=3):
+    detail = values.detail(identity, {'level': level, 'tier': tier})
+    keys = (('armor_defense', 'faith_defense', 'strength_requirement') if identity.startswith('items.armor.') else
+            ('damage_min', 'damage_max', 'strength_requirement', 'accuracy_multiplier', 'attack_delay', 'attack_reach'))
+    cells = {row['id']: row for section in detail['blocks'] for row in section.get('values', ())
+             if row.get('id') in keys}
+    return [cells[key] for key in keys if key in cells]
+
+
 def equipment_metrics(values, identity, level, tier=3):
-    """Only return supported base stats; never fabricate zero for a missing stat."""
-    detail = values.detail(identity, {'level': level,'tier':tier})
-    metrics = {v['label']: v['value'] for b in detail['blocks'] for v in b.get('values', [])}
-    labels = ('最低基础伤害', '最高基础伤害', '力量需求', '命中倍率', '攻击耗时', '攻击距离')
-    current = next((b for b in detail['blocks'] if b['title'] == f'当前 {level:+d} 装备数值'), None)
-    if identity.startswith('items.armor.'):
-        labels = ('常规减伤','信念护体','力量需求') if identity.rsplit('.',1)[-1] in CLASS_ARMORS else tuple(v['label'] for v in (current or {}).get('values', []))
-    return {key: metrics[key] for key in labels if key in metrics}
+    return {cell['label']: cell['value'] for cell in base_equipment_rows(values, identity, level, tier)}
 
 
 def missile_metrics(values, identity, level, mastery='0', augment='NONE', strength=14, level_known=None, starting_level=None):
     """Ordinary single-hit references; world/proc conditions remain separate."""
     from .engine import missile_strength_requirement
-    from .values import metric
+    from .values import equipment_metric, metric
     tier = MISSILE_PUBLIC_TYPES[identity][0]
     owner = values.identity(next(e for e in values.catalog.entries if e['id']==identity))
     damage_factor = {'NONE':1,'SPEED':.7,'DAMAGE':1.5}[augment]
@@ -117,24 +119,24 @@ def missile_metrics(values, identity, level, mastery='0', augment='NONE', streng
     accuracy = '已计力量不足时每缺1点除以1.5；这是内部命中倍率，不是最终命中概率；未计诅咒等额外修正'
     delay = '已计强化与力量不足时每缺1点乘1.2；未计狂怒之戒、剑舞等攻速效果'
     readiness = '；手里剑快速投掷冷却标记存在时' if identity.endswith('.shuriken') else ''
-    rows = [metric('最低基础伤害',damage[0],'HP',base+'；普通直接命中，特殊触发另列'),
-        metric('最高基础伤害',damage[1],'HP',base+'；普通直接命中，特殊触发另列'),
-        metric('力量需求',need,'点','同阶普通力量需求减1；精通再减2'+assumptions),
-        metric('力量缺口',deficit,'点','按所填有效力量'+assumptions),
-        metric('额外力量伤害',f'0–{max(0,strength-need)}','HP','超出需求的力量单独随机追加，不乘基础伤害强化倍率'+assumptions),
-        metric('相邻投掷命中倍率',.5/1.5**deficit,'倍','目标相邻且贴身投掷天赋0点；'+accuracy),
-        metric('非相邻投掷命中倍率',1.5/1.5**deficit,'倍','目标非相邻；'+accuracy),
+    rows = [equipment_metric('damage_min',damage[0],base+'；普通直接命中，特殊触发另列'),
+        equipment_metric('damage_max',damage[1],base+'；普通直接命中，特殊触发另列'),
+        equipment_metric('strength_requirement',need,'同阶普通力量需求减1；精通再减2'+assumptions),
+        equipment_metric('strength_deficit',deficit,'按所填有效力量'+assumptions),
+        equipment_metric('extra_strength_damage',(0, max(0, strength-need)),'超出需求的力量单独随机追加，不乘基础伤害强化倍率'+assumptions),
+        equipment_metric('adjacent_accuracy',.5/1.5**deficit,'目标相邻且贴身投掷天赋0点；'+accuracy),
+        equipment_metric('ranged_accuracy',1.5/1.5**deficit,'目标非相邻；'+accuracy),
         metric('贴身投掷天赋命中分支','按点数核对','倍','目标相邻时，基础倍率为0.5+0.25×贴身投掷天赋点数，再应用力量不足惩罚；当前点数未填写，不推断实际生效值'),
-        metric('目标投掷耗时',delay_factor*1.2**deficit,'回合','投向其他角色'+readiness+'；'+delay)]
+        equipment_metric('target_throw_delay',delay_factor*1.2**deficit,'投向其他角色'+readiness+'；'+delay)]
     if identity.endswith('.forcecube'):
-        rows.extend([metric('非坑空格投掷耗时',delay_factor*1.2**deficit,'回合','震爆方石落点无角色且不是坑；'+delay),
-                     metric('坑空格投掷耗时',1,'回合','落点为无角色的坑；使用物品基础投掷时间')])
+        rows.extend([equipment_metric('nonpit_throw_delay',delay_factor*1.2**deficit,'震爆方石落点无角色且不是坑；'+delay),
+                     equipment_metric('pit_throw_delay',1,'落点为无角色的坑；使用物品基础投掷时间')])
     else:
-        rows.append(metric('空格投掷耗时',1,'回合','落点无其他角色'+readiness+'；使用物品基础投掷时间，不套用武器强化或力量耗时惩罚'))
+        rows.append(equipment_metric('empty_throw_delay',1,'落点无其他角色'+readiness+'；使用物品基础投掷时间，不套用武器强化或力量耗时惩罚'))
     if identity.endswith('.shuriken'):
-        rows.append(metric('快速投掷就绪耗时',0,'回合','手里剑快速投掷冷却标记不存在时；目标与空格投掷均瞬发。未读取当前标记，不能据此确认当前已就绪'))
+        rows.append(equipment_metric('ready_throw_delay',0,'手里剑快速投掷冷却标记不存在时；目标与空格投掷均瞬发。未读取当前标记，不能据此确认当前已就绪'))
     if identity.endswith('.heavyboomerang'):
-        rows.append(metric('回旋命中倍率',1.5/1.5**deficit,'倍','重型回旋镖实际回旋攻击时，与相邻性无关；'+accuracy+'；回旋目标、地点与时机未确认，不保证再次命中'))
+        rows.append(equipment_metric('return_accuracy',1.5/1.5**deficit,'重型回旋镖实际回旋攻击时，与相邻性无关；'+accuracy+'；回旋目标、地点与时机未确认，不保证再次命中'))
     special = {'bolas':'套索附带残废单独触发，未折算为直接伤害',
         'fishingspear':'捕鱼矛对食人鱼的伤害至少为目标当前生命的一半；目标未填写，未并入基础伤害',
         'forcecube':'震爆方石分别攻击落点和周围八格的角色，可能击中英雄；未保证命中数量或群体总伤害',
@@ -193,7 +195,8 @@ def compare_equipment(values, raw):
         choice={'id':identity,'name':entry['name'],'level':level,'upgraded_level':branches[0]['level'] if branches else None,
                 'current':current,'upgraded':upgraded,'upgrade_risk':upgrade_risk(level),
                 'current_metrics':current_rows,'upgraded_metrics':upgraded_rows}
-        attach_upgrade_fields(choice,branches,original_infusion=raw.get('infusion_'+suffix,'0'))
+        attach_upgrade_fields(choice,branches,original_infusion=raw.get('infusion_'+suffix,'0'),
+                              original_curse=raw.get('curse_'+suffix,'unknown'))
         choices.append(choice)
     if choices[0]['id'].startswith('items.armor.') != choices[1]['id'].startswith('items.armor.'):
         raise ValueError('武器与武器、护甲与护甲分别比较')
@@ -212,7 +215,9 @@ def compare_equipment(values, raw):
         result['explanation']['tradeoff']='先核对相邻性、力量缺口与投掷耗时，再比较单次基础伤害和各物品特殊效果；回旋与群体效果不保证额外命中。'
         result['explanation']['boundary']=result['notice']
         for explanation,choice in zip(result['explanation']['choices'],choices):
-            explanation['timing_and_accuracy']='；'.join(row['label']+' '+row['value']+row['unit']+'（'+row['condition']+'）' for row in choice['current_metrics'] if '命中倍率' in row['label'] or '耗时' in row['label'])
+            explanation['timing_and_accuracy']='；'.join(row['label']+' '+row['value']+row['unit']+'（'+row['condition']+'）' for row in choice['current_metrics'] if row.get('id') in
+                ('adjacent_accuracy', 'ranged_accuracy', 'return_accuracy', 'target_throw_delay',
+                 'empty_throw_delay', 'nonpit_throw_delay', 'pit_throw_delay', 'ready_throw_delay'))
     result['notice']+=' 注魔仅按明确手填假设；旧方案沿用无注魔的普通等级假设。硬化的当次升级保留诅咒效果，即便本次失去硬化；之后无硬化的卷轴才可能移除效果与注魔。随机分支分别列出，未确认注魔不推算升级。'
     if raw.get('combat_model'):
         result['notice']=result['notice'].replace('未合并戒指、天赋、诅咒、偷袭伤害和临时状态', '基础行未合并戒指、天赋、诅咒、偷袭伤害和临时状态')
@@ -226,37 +231,35 @@ def compare_equipment(values, raw):
     return attach_scenes(result, raw)
 
 def adjusted_equipment_metrics(values, identity, actual_level, armor_tier, mastery, augment, strength):
-    from .rules import display
-    if identity in MISSILE_PUBLIC_TYPES:
-        return {row['label']:row['value'] for row in missile_metrics(values,identity,actual_level,mastery,augment,strength)}
-    stats = equipment_metrics(values, identity, actual_level, armor_tier)
-    armor = identity.startswith('items.armor.')
-    if '力量需求' in stats:
-        need = int(stats['力量需求']) - (2 if mastery == '1' else 0)
-        stats['力量需求'] = str(need)
-        stats['力量缺口'] = str(max(0, need-strength))
-        deficit = max(0, need-strength)
-        if not armor:
-            damage_factor = {'NONE': 1, 'SPEED': .7, 'DAMAGE': 1.5}[augment]
-            delay_factor = {'NONE': 1, 'SPEED': 2/3, 'DAMAGE': 5/3}[augment]
-            for label in ('最低基础伤害', '最高基础伤害'):
-                if label in stats: stats[label] = str(augmented_damage(float(stats[label]),damage_factor))
-            if '攻击耗时' in stats: stats['攻击耗时'] = display(float(stats['攻击耗时'])*delay_factor*1.2**deficit)
-            if '命中倍率' in stats: stats['命中倍率'] = display(float(stats['命中倍率'])/1.5**deficit)
-            stats['额外力量伤害'] = f'0–{max(0, strength-need)}'
-            stats['武器额外减伤'] = f'0–{max(0,passive_defense(identity,actual_level)-2*deficit)}'
-            stats['力量与武器允许偷袭'] = '否' if deficit or identity.endswith('.flail') else '是'
-        else:
-            tail=identity.rsplit('.',1)[-1]
-            tier=armor_tier if tail in CLASS_ARMORS else next((v for k,v in values.catalog.data['tiers'].items() if k.lower()==tail),None)
-            if tier is None:
-                raise ValueError('特殊护甲请查看独立数值页')
-            normal_min,normal_max,challenge_max=armor_ranges(tier,actual_level,augment)
-            stats['常规减伤']=f'{max(0,normal_min-2*deficit)}–{max(0,normal_max-2*deficit)}'
-            stats['信念护体']=f'0–{max(0,challenge_max-2*deficit)}'
-            stats['护甲闪避惩罚倍率']=display(1/1.5**deficit)
-            stats['护甲强化闪避加值']=str({'NONE':0,'EVASION':2,'DEFENSE':-2}[augment]*(2+actual_level))
-            stats['移动速度倍率']=display(1/1.2**deficit)
+    stats = {row['id']: row['raw'] for row in base_equipment_rows(values, identity, actual_level, armor_tier)}
+    if stats.get('strength_requirement') is None:
+        return stats
+    need = stats['strength_requirement'] - (2 if mastery == '1' else 0)
+    deficit = max(0, need - strength)
+    stats.update(strength_requirement=need, strength_deficit=deficit)
+    if identity.startswith('items.armor.'):
+        tail = identity.rsplit('.', 1)[-1]
+        tier = armor_tier if tail in CLASS_ARMORS else next((v for k,v in values.catalog.data['tiers'].items() if k.lower()==tail), None)
+        if tier is None:
+            raise ValueError('特殊护甲请查看独立数值页')
+        low, high, faith = armor_ranges(tier, actual_level, augment)
+        stats.update(armor_defense=(max(0, low-2*deficit), max(0, high-2*deficit)),
+                     faith_defense=(0, max(0, faith-2*deficit)), armor_evasion_multiplier=1/1.5**deficit,
+                     armor_evasion_bonus={'NONE':0, 'EVASION':2, 'DEFENSE':-2}[augment]*(2+actual_level),
+                     move_speed_multiplier=1/1.2**deficit)
+    else:
+        damage_factor = {'NONE': 1, 'SPEED': .7, 'DAMAGE': 1.5}[augment]
+        delay_factor = {'NONE': 1, 'SPEED': 2/3, 'DAMAGE': 5/3}[augment]
+        for key in ('damage_min', 'damage_max'):
+            if key in stats:
+                stats[key] = augmented_damage(stats[key], damage_factor)
+        if 'attack_delay' in stats:
+            stats['attack_delay'] = stats['attack_delay'] * delay_factor * 1.2**deficit
+        if 'accuracy_multiplier' in stats:
+            stats['accuracy_multiplier'] /= 1.5**deficit
+        stats.update(extra_strength_damage=(0, max(0, strength-need)),
+                     weapon_defense=(0, max(0, passive_defense(identity,actual_level)-2*deficit)),
+                     sneak_allowed='否' if deficit or identity.endswith('.flail') else '是')
     return stats
 
 
@@ -275,7 +278,7 @@ def bounded_integer(value, label, low, high):
 
 def plan_equipment(values, raw, choices):
     from .engine import strength_requirement
-    from .values_investment import phase_changes, upgrade_path, upgrade_branches, attach_upgrade_fields, displayed_upgrade_level
+    from .values_investment import metric_raw, phase_changes, upgrade_path, upgrade_branches, attach_upgrade_fields, displayed_upgrade_level
     mode = raw.get('investment_mode', 'min_strength')
     upgrade_budget = bounded_integer(raw.get('upgrade_budget', 0), '升级卷轴预算', 0, 100)
     strength_budget = bounded_integer(raw.get('strength_budget', 0), '拟投入力量药剂', 0, 99)
@@ -313,9 +316,12 @@ def plan_equipment(values, raw, choices):
                 'remaining_upgrades':upgrade_budget-investment,'spent_strength':strength_budget,'remaining_strength':0,
                 'metric_rows':cells,'metrics':{cell['label']:cell['value'] for cell in cells},
                 'changes':phase_changes(choice['current_metrics'],cells)}
-            attach_upgrade_fields(option,branches if investment else [],original_infusion=raw.get('infusion_'+suffix,'0'))
+            attach_upgrade_fields(option,branches if investment else [],original_infusion=raw.get('infusion_'+suffix,'0'),
+                              original_curse=raw.get('curse_'+suffix,'unknown'))
             option['upgrade_pending']=path is None
-            option['remaining_strength_deficit']=max((int(branch['metrics'].get('力量缺口','0')) for branch in branches),default=int(option['metrics'].get('力量缺口','0')))
+            outcomes = [branch['metric_rows'] for branch in branches] or [cells]
+            deficits = [metric_raw(rows, 'strength_deficit') for rows in outcomes]
+            option['remaining_strength_deficit'] = max(deficits) if None not in deficits else None
             alternatives.append(option)
         spent=min(len(alternatives)-1,needed if mode=='min_strength' and needed is not None else upgrade_budget)
         final=alternatives[spent]

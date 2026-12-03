@@ -252,8 +252,7 @@ class NativeFloorGuideTests(unittest.TestCase):
         public=self.ui.floor_state(snap)
         self.assertFalse(public['revealed'])
         self.assertEqual(public['nodes'][0]['children'],[])
-        self.assertFalse(public['nodes'][1]['expanded'])
-        self.assertTrue(all(not row.get('expanded') for row in public['nodes'][1]['children']))
+        self.assertEqual([row['id'] for row in public['nodes']], ['hidden'])
         self.assert_native_transport(public)
         self.ui.reveal_floor({'token':public['token']})
         work,finish=self.jobs.pop();result=work();finish(result,None)
@@ -280,19 +279,15 @@ class NativeFloorGuideTests(unittest.TestCase):
         self.assertLessEqual(len(wire),MAX_LINE)
         self.assertEqual(json.loads(wire)['floor_guide'],state)
 
-    def test_native_leaf_details_keep_own_fields_and_shared_conditions_on_parent(self):
-        block={'title':'战斗与掉落','note':'完整块条件；仅在父节点传输一次。',
-               'values':[{'label':'伤害','value':'3–8','unit':'点','condition':'仅已命中时'}],
-               'columns':['物品','数量','概率','附加条件'],
-               'rows':[['测试物品',1,'25%','第四列条件不得丢失']]}
-        with patch.object(PlayerValues,'detail',return_value={'inputs':[],'blocks':[block]}):
-            public=self.ui.floor_state(self.session.snapshot())
-        monster=next(row for row in public['nodes'][1]['children'] if row['id']=='actors.mobs.crab')
-        preview=monster['children'][0]
-        self.assertEqual(preview['detail'],block['note'])
-        self.assertEqual([row['detail'] for row in preview['children']],
-                         ['伤害：3–8 点\n仅已命中时','物品：测试物品\n数量：1\n概率：25%\n附加条件：第四列条件不得丢失'])
-        self.assertIn('本层条件参考',monster['detail'])
+    def guide(self):
+        data = self.session.snapshot()['data']
+        return floor_encounters({'depth': data['depth'], 'branch': data.get('branch', 0),
+            'version': data.get('version'), 'challenges': data.get('challenges_mask')}, self.session.catalog)
+
+    def test_native_floor_does_not_compute_unused_monster_details(self):
+        with patch.object(PlayerValues, 'detail', side_effect=AssertionError('unexpected monster detail')):
+            public = self.ui.floor_state(self.session.snapshot())
+        self.assertEqual([node['id'] for node in public['nodes']], ['hidden'])
         self.assert_native_transport(public)
 
     def test_native_old_snapshot_and_late_hidden_result_are_retired(self):
@@ -397,15 +392,13 @@ class NativeFloorGuideTests(unittest.TestCase):
         self.assertTrue(origin['fields']['hero_level'].endswith(' 保存'))
         self.assertEqual(controller.lookup.calculated['hero_level'], 5)
 
-    def test_native_public_mechanism_preview_discloses_its_example_inputs(self):
-        public=self.ui.floor_state(self.session.snapshot())
-        swarm=next(row for row in public['nodes'][1]['children'] if row['id']=='actors.mobs.swarm')
-        mechanics=next(row for row in swarm['children'] if row['text']=='特殊攻击与机制')
-        parameters=mechanics['children'][0]
-        self.assertEqual(parameters['id'],'reference-params')
-        self.assertIn('当前生命：40',parameters['text'])
-        self.assertIn('整数伤害：20',parameters['text'])
-        self.assertIn('未读取敌人',parameters['detail'])
+    def test_public_mechanism_discloses_its_example_inputs(self):
+        row = next(r for r in self.guide()['rows'] if r['id'] == 'actors.mobs.swarm')
+        detail = self.session.values.detail(row['id'], {'depth': 4, 'hero_level': 5})
+        fields = {field['key']: field['value'] for field in detail['inputs']}
+        self.assertEqual(str(fields['target_hp']), '40')
+        self.assertEqual(str(fields['damage']), '20')
+        self.assertIn('特殊攻击与机制', [block['title'] for block in detail['blocks']])
 
     def test_native_spectral_reference_keeps_fixed_summon_depth(self):
         snap=self.session.snapshot();snap['data']['depth']=8
@@ -423,9 +416,7 @@ class NativeFloorGuideTests(unittest.TestCase):
 
     def test_native_condition_groups_are_collapsed_and_nested_references_still_open(self):
         public=self.ui.floor_state(self.session.snapshot())
-        groups=[r for r in public['nodes'][1]['children'] if r['id'].startswith('group-')]
-        self.assertTrue(groups)
-        self.assertTrue(all(not row.get('expanded') for row in groups))
+        self.assertTrue(any(r.get('fold_group') for r in self.guide()['rows']))
         calls=[];self.ui.manager.open_reference=lambda *args:calls.append(args)
         self.ui.frozen=False
         self.ui.dispatch({'action':'floor_reference','token':public['token'],'id':'actors.mobs.greatcrab'})
@@ -437,7 +428,7 @@ class NativeFloorGuideTests(unittest.TestCase):
         self.game.update(depth=20,challenges=0)
         self.save();self.session.refresh()
         ordinary=self.ui.floor_state(self.session.snapshot())
-        self.assertNotIn('actors.mobs.dwarfking$dkgolem',self.ui._floor_reference_rows)
+        self.assertNotIn('actors.mobs.dwarfking$dkgolem',{r['id'] for r in self.guide()['rows']})
         self.game['challenges']=256
         self.save();self.session.refresh()
         snap=self.session.snapshot()
@@ -445,13 +436,12 @@ class NativeFloorGuideTests(unittest.TestCase):
         self.assertTrue(snap['data']['challenges_known'])
         public=self.ui.floor_state(snap)
         self.assertNotEqual(public['owner'],ordinary['owner'])
-        king=next(r for r in public['nodes'][1]['children'] if r['id']=='actors.mobs.dwarfking')
-        self.assertIn('生命 450',king['text'])
-        health=next(b for b in king['children'] if b['text']=='常规战斗数值')['children'][0]
-        self.assertIn('450',health['text'])
-        group=next(r for r in public['nodes'][1]['children'] if r['id']=='group-绝命头目挑战支援')
-        self.assertFalse(group.get('expanded',False))
-        self.assertEqual(group['children'][0]['id'],'actors.mobs.dwarfking$dkgolem')
+        rows = self.guide()['rows']
+        king = next(r for r in rows if r['id'] == 'actors.mobs.dwarfking')
+        self.assertEqual(king['hp'], '450')
+        detail = self.session.values.detail(king['id'], king['reference_params'])
+        self.assertIn('450', str(detail['blocks'][0]['values'][0]['value']))
+        self.assertTrue(any(r['id']=='actors.mobs.dwarfking$dkgolem' and r['fold_group']=='绝命头目挑战支援' for r in rows))
         catalog=inspect_saved(self.session,{'action':'catalog'})
         self.assertEqual(catalog['source']['challenges_mask'],256)
         self.assertTrue(catalog['source']['challenges_known'])
@@ -462,22 +452,21 @@ class NativeFloorGuideTests(unittest.TestCase):
         self.assertIn('所选存档',calls[0][0]['field_origins']['stronger_bosses'])
         self.game.pop('challenges');self.save();self.session.refresh()
         unknown=self.ui.floor_state(self.session.snapshot())
-        self.assertIn('挑战信息未确认',unknown['nodes'][1]['detail'])
-        king=next(r for r in unknown['nodes'][1]['children'] if r['id']=='actors.mobs.dwarfking')
-        self.assertIn('生命 300',king['text'])
+        self.assertIn('挑战未确认', unknown['warning'])
+        king = next(r for r in self.guide()['rows'] if r['id']=='actors.mobs.dwarfking')
+        self.assertEqual(king['hp'], '300')
         self.assertIsNone(self.session.snapshot()['data']['challenges_mask'])
 
     def test_vault_mechanisms_are_closed_and_reference_existing_numeric_profiles(self):
         self.game.update(depth=17,branch=1,challenges=0)
         self.save();self.session.refresh()
         public=self.ui.floor_state(self.session.snapshot())
-        group=next(r for r in public['nodes'][1]['children'] if r['id']=='group-宝库机关/房间条件')
-        self.assertFalse(group.get('expanded',False))
-        self.assertEqual({r['id'] for r in group['children']},{'actors.mobs.npcs.vaultsentry','actors.mobs.npcs.vaultlaser'})
-        for row in group['children']:
-            self.assertIn('生命 不可破坏',row['text'])
-            self.assertFalse(row.get('expanded',False))
-            self.assertTrue(any(b['text']=='特殊攻击与机制' for b in row['children']))
+        self.assertEqual([node['id'] for node in public['nodes']], ['hidden'])
+        rows = [r for r in self.guide()['rows'] if r.get('fold_group')=='宝库机关/房间条件']
+        self.assertEqual({r['id'] for r in rows}, {'actors.mobs.npcs.vaultsentry','actors.mobs.npcs.vaultlaser'})
+        for row in rows:
+            self.assertEqual(row['hp'], '不可破坏')
+            self.assertIn('特殊攻击与机制', [b['title'] for b in self.session.values.detail(row['id'])['blocks']])
 
 
 if __name__=='__main__': unittest.main()

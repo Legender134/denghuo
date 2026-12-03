@@ -17,11 +17,20 @@ LEVEL_TYPES={'SewerLevel','SewerBossLevel','PrisonLevel','PrisonBossLevel','Cave
 
 
 class SaveError(ValueError):
-    pass
+    state = 'invalid'
+
+
+class EmptySlot(SaveError):
+    state = 'empty'
+
+
+class UnstableSave(SaveError):
+    state = 'unstable'
 
 
 class EndedRun(SaveError):
     """Stable game.dat bytes match Dungeon.deleteGame's byte-one marker."""
+    state = 'ended'
 
 
 def file_stamp(stat):
@@ -168,19 +177,19 @@ def read_bundle(path: Path) -> dict:
     """No repair, rename, write, or fallback to a different save ever occurs here."""
     try:
         before = path.stat()
-        if before.st_size == 0:
-            raise SaveError("空存档（此槽位可能已结束）")
         if before.st_size > MAX_BYTES:
             raise SaveError("存档过大，未读取")
         with open_save(path) as stream:
             raw = stream.read(MAX_BYTES + 1)
         after = path.stat()
         if file_stamp(before) != file_stamp(after):
-            raise SaveError("游戏正在写入存档，稍后重试")
+            raise UnstableSave("游戏正在写入存档，稍后重试")
         return read_bundle_data(raw)
+    except OSError as exc:
+        raise UnstableSave("存档暂时无法读取，可能正在保存或格式不兼容") from exc
     except SaveError:
         raise
-    except (OSError, ValueError, EOFError, RecursionError, OverflowError, zlib.error) as exc:
+    except (ValueError, EOFError, RecursionError, OverflowError, zlib.error) as exc:
         raise SaveError("存档暂时无法读取，可能正在保存或格式不兼容") from exc
 
 
@@ -189,7 +198,9 @@ def read_bundle_data(raw: bytes) -> dict:
     try:
         if raw == b'\x01':
             raise EndedRun("游戏已标记此槽位的本局结束；新局保存后会自动读取")
-        if len(raw) <= 1:
+        if raw in (b'', b'\x00'):
+            raise EmptySlot("空存档（此槽位可能已结束）")
+        if len(raw) == 1:
             raise SaveError("空存档（此槽位可能已结束）")
         if len(raw) > MAX_BYTES:
             raise SaveError("存档过大，未读取")
@@ -209,6 +220,13 @@ def read_bundle_data(raw: bytes) -> dict:
         raise SaveError("存档暂时无法读取，可能正在保存或格式不兼容") from exc
 
 
+def valid_slot(root, number, game, modified):
+    hero = game["hero"]
+    return {"id": number, "path": str(root / f"game{number}" / "game.dat"), "modified": modified,
+            "valid": True, "state": "valid", "hero_class": hero["class"], "depth": game.get("depth"),
+            "level": hero.get("lvl"), "hp": hero["HP"], "version": game.get("version")}
+
+
 def list_slots(root: Path) -> list[dict]:
     result = []
     for number in range(1, 7):
@@ -221,11 +239,10 @@ def list_slots(root: Path) -> list[dict]:
             game = read_bundle(path)
             validate_hero(game)
             validate_location(game)
-            hero = game.get("hero")
-            row.update(valid=True, hero_class=hero["class"], depth=game.get("depth"),
-                       level=hero.get("lvl"), hp=hero["HP"], version=game.get("version"))
+            row = valid_slot(root, number, game, row["modified"])
         except (SaveError, OSError) as exc:
             row["error"] = str(exc)
+            row["state"] = exc.state if isinstance(exc, SaveError) else "unstable"
         result.append(row)
     return result
 
@@ -277,9 +294,9 @@ def read_slot(root: Path, number: int) -> tuple[dict, dict | None, float, str]:
     try:
         final_stamp = file_stamp(path.stat())
     except OSError as exc:
-        raise SaveError("角色存档在读取期间无法访问，稍后自动重试") from exc
+        raise UnstableSave("角色存档在读取期间无法访问，稍后自动重试") from exc
     if file_stamp(game_stat) != final_stamp:
-        raise SaveError("游戏正在写入存档，稍后重试")
+        raise UnstableSave("游戏正在写入存档，稍后重试")
     if level is not None and level_stat is not None:
         try:
             if file_stamp(level_stat) != file_stamp(level_path.stat()):

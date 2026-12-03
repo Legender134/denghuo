@@ -6,6 +6,7 @@ This planner never guesses unidentified item identities or applies game actions.
 from collections import Counter
 import copy
 import re
+from types import MappingProxyType
 
 VERSION = '4.0.2'
 VERSION_CODE = 922
@@ -133,7 +134,7 @@ def validate_plan(raw):
     return copy.deepcopy(raw)
 
 
-def recipe_list(catalog):
+def build_fixed_recipes(catalog):
     if catalog.data.get('version') != VERSION or catalog.data.get('commit') != COMMIT:
         raise ValueError('炼金规则仅核对官方 4.0.2；当前资料版本不同，请保留方案并核对版本')
     entries = {row['id']: row for row in catalog.entries}
@@ -155,7 +156,20 @@ def recipe_list(catalog):
         if not row['source']:
             raise ValueError('炼金来源证据缺失，请重新生成官方固定版本资料')
         result.append(row)
-    return result
+    for row in result:
+        row['inputs'] = tuple(MappingProxyType(i) for i in row['inputs'])
+        row['source'] = MappingProxyType(row['source'])
+    return tuple(MappingProxyType(row) for row in result)
+
+
+def recipe_list(catalog):
+    """Return caller-owned JSON rows from this catalog's pinned recipe table."""
+    if catalog.data.get('version') != VERSION or catalog.data.get('commit') != COMMIT:
+        raise ValueError('炼金规则仅核对官方 4.0.2；当前资料版本不同，请保留方案并核对版本')
+    fixed = getattr(catalog, 'fixed_recipes', None)
+    if fixed is None:
+        fixed = build_fixed_recipes(catalog)
+    return [{**row, 'inputs': [dict(i) for i in row['inputs']], 'source': dict(row['source'])} for row in fixed]
 
 
 def aggregate_ingredients(inputs):
@@ -225,12 +239,17 @@ def calculate(catalog, raw, values=None):
     return args, result
 
 
-def resources_from_snapshot(session):
+def resources_from_snapshot(session=None, *, snapshot=None, catalog=None, recipes=None):
     from .decisions import source
-    snapshot = session.snapshot()
+    if snapshot is None:
+        snapshot = session.snapshot()
+    if catalog is None:
+        catalog = session.catalog
+    if recipes is None:
+        recipes = recipe_list(catalog)
     data = {} if snapshot.get('error') else snapshot.get('data') or {}
     provenance = source(snapshot)
-    allowed = {i['id'] for row in recipe_list(session.catalog) for i in row['inputs']}
+    allowed = {i['id'] for row in recipes for i in row['inputs']}
     counts = Counter()
     unknown = 0
     compatible = data.get('version') == VERSION_CODE and provenance['mode'] == 'save'
@@ -244,8 +263,8 @@ def resources_from_snapshot(session):
             counts[row['key']] += row['quantity']
     counts = {key: value for key, value in counts.items() if value <= MAX_INT}
     energy = data.get('energy')
-    valid_energy = compatible and type(energy) in (int, float) and 0 <= energy <= MAX_INT and int(energy) == energy
-    entries = {row['id'] for row in session.catalog.entries}
+    valid_energy = compatible and type(energy) is int and 0 <= energy <= MAX_INT
+    entries = catalog.entry_index
     instances = []
     for index, row in enumerate(data.get('items', [])):
         quantity = row.get('quantity')
@@ -260,19 +279,22 @@ def resources_from_snapshot(session):
                               'quantity': quantity, 'reserve': 0, 'origin': 'known', 'state': state})
     return {'resources': [{'id': key, 'quantity': count, 'origin': 'known'} for key, count in counts.items()],
             'instances': instances,
-            'energy': int(energy) if valid_energy else None, 'reference_version': data.get('version'),
+            'energy': energy if valid_energy else None, 'reference_version': data.get('version'),
             'compatible': compatible, 'unknown_excluded': unknown, 'source': provenance,
             'message': '最近存档的已知可用材料；未知身份已排除，带入会替换材料总量，不叠加库存。' if compatible else '没有可带入的官方 4.0.2 存档参考；可明确手填假设。'}
 
 
-def status(session):
+def status(session, snapshot=None):
     try:
         from .alchemy_flow import family_list, resource_catalog
-        return {'available': True, 'recipes': recipe_list(session.catalog), 'version': VERSION, 'commit': COMMIT,
-                'families': family_list(session.catalog), 'format_versions': [1, 2],
+        catalog = session.catalog
+        recipes = recipe_list(catalog)
+        resources = resource_catalog(catalog, fixed=recipes)
+        return {'available': True, 'recipes': recipes, 'version': VERSION, 'commit': COMMIT,
+                'families': family_list(catalog, fixed=recipes, resources=resources), 'format_versions': [1, 2],
                 'registered_families': copy.deepcopy(session.catalog.data.get('alchemy_families', [])),
-                'resource_catalog': resource_catalog(session.catalog),
-                'max_integer': MAX_INT, 'resources': resources_from_snapshot(session)}
+                'resource_catalog': resources,
+                'max_integer': MAX_INT, 'resources': resources_from_snapshot(session, snapshot=snapshot, catalog=catalog, recipes=recipes)}
     except ValueError as exc:
         return {'available': False, 'recipes': [], 'version': VERSION, 'commit': COMMIT,
                 'max_integer': MAX_INT, 'error': str(exc)}

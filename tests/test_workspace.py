@@ -539,6 +539,7 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaises(HTTPError) as conflict:
                 request('/api/play-settings', {'settings':{'alerts':True},'revision':play['revision']})
             self.assertEqual(conflict.exception.code, 400)
+            self.assertEqual(json.load(conflict.exception)['code'], 'settings_conflict')
             self.assertFalse(request('/api/play-settings')[1]['settings']['alerts'])
             self.assertGreater(request('/api/play-settings/reload', {'revision':saved['revision']})[1]['revision'], saved['revision'])
             diagnostic = request('/api/help/export')[1]

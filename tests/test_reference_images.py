@@ -10,8 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = '57a4e06a4caf162446d1c28caa7983f0493fecf0'
-UPSTREAM = Path(os.environ.get('DENGHUO_UPSTREAM_SOURCE', str(
-    ROOT / '.local/polish/round-34-candidate/c/external/game' / ('shattered-pixel-dungeon-'+COMMIT))))
+UPSTREAM = Path(os.environ.get('DENGHUO_UPSTREAM_SOURCE') or ROOT / '.research/player-upstream-4.0.2')
 PIL_AVAILABLE = importlib.util.find_spec('PIL') is not None
 
 

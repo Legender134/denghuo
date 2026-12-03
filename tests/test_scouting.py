@@ -257,10 +257,10 @@ class ScoutingTests(unittest.TestCase):
         thread.start()
         opener=build_opener(ProxyHandler({}))
         original=self.tree()
-        def send(payload,status=200,authorized=True):
+        def send(payload,status=200,authorized=True,query=""):
             headers={'Content-Type':'application/json','Origin':server.origin}
             if authorized:headers['X-Companion-Token']=server.token
-            request=Request(server.origin+'/api/scouting',data=json.dumps(payload).encode(),headers=headers)
+            request=Request(server.origin+'/api/scouting'+query,data=json.dumps(payload).encode(),headers=headers)
             try:
                 with opener.open(request,timeout=5) as response: code,raw=response.status,response.read()
             except HTTPError as exc:code,raw=exc.code,exc.read()
@@ -285,6 +285,11 @@ class ScoutingTests(unittest.TestCase):
             send({**request,'reveal':False},400)
             result=send(request)
             self.assertEqual(result['item_count'],6)
+            short = send(request, query='?textures=url')
+            for key in ('atlas', 'water', 'items'):
+                self.assertTrue(result['map']['art'][key])
+                self.assertTrue(short['map']['art'][key+'_url'].startswith('/map-atlas/'))
+                self.assertNotIn(key, short['map']['art'])
             self.assertEqual(self.tree(),original)
             self.game['hero']['HP']=21
             self.save()

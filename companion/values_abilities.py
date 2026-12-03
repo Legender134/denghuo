@@ -4,7 +4,7 @@ import math
 from .game_math import challenge_healing, float32
 
 
-def add_advanced_values(engine, identity, p, result, requested):
+def add_advanced_values(engine, identity, p, result, requested, *, enemy_reference=None):
     from .values import block, metric, table, rounded, display
 
     h, strength, hp, ht, damage = p['hero_level'], p['strength'], p['hp'], p['max_hp'], p['damage']
@@ -264,7 +264,8 @@ def add_advanced_values(engine, identity, p, result, requested):
         requested.add('power');rows=[metric('按你填写的剩余时间',p['power'],'回合','不同来源没有统一时限；此处填写游戏中状态图标的剩余时间')]
     elif identity == 'actors.mobs.goo':
         result.append(table('粘咕血量与挑战',['模式','最大生命HP','狂暴开始生命HP','水中每次治疗HP'],[['普通',100,50,1],['绝命头目',120,60,'依次1、2、3，之后3']], '离开水面或生命已满后，连续治疗增幅重置。'))
-        result.append(table('粘咕攻击阶段',['生命阶段','普通攻击HP','蓄力攻击HP','普通命中','蓄力命中','基础闪避'],[['超过50%','1–8','3–24',10,20,8],['不高于50%','1–12','3–36',15,30,12]],'没有其他增益，目标护甲仍生效。'))
+        if not enemy_reference:
+            result.append(table('粘咕攻击阶段',['生命阶段','普通攻击HP','蓄力攻击HP','普通命中','蓄力命中','基础闪避'],[['超过50%','1–8','3–24',10,20,8],['不高于50%','1–12','3–36',15,30,12]],'没有其他增益，目标护甲仍生效。'))
         rows=[metric('基础护甲','0–2','HP'),metric('命中时施加淤泥概率',100/3,'%'),metric('蓄力攻击最大距离',2,'格'),metric('正常开始蓄力概率',20,'%','超过半血，非已在蓄力状态'),metric('狂暴开始蓄力概率',50,'%','半血以下')]
     elif identity == 'actors.mobs.tengu':
         result.append(table('天狗血量与阶段',['模式','最大生命HP','进入第二阶段生命HP','触发跳跃的生命档宽HP'],[['普通',200,100,25],['绝命头目',250,125,31]],'一击不能穿过多个生命档，最终血量还受阶段限制。'))

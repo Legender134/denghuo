@@ -67,21 +67,24 @@ def peek_reference(session, snap, pinned=None):
         if not (item['known'] or item.get('revealed') is True):
             lines.append('尚未鉴定，隐藏效果与真实身份不展开。')
         else:
-            from .values_decisions import equipment_metrics
+            from .values_decisions import base_equipment_rows
             level = item['level'] if item.get('level_known') else 0
             if item['key'].startswith('items.armor.') and item.get('tier') is None:
                 metrics = {}
                 lines.append('原护甲阶数未知，不能推算减伤与力量需求。')
             else:
-                metrics = equipment_metrics(session.values, item['key'], level, item.get('tier') or 3)
-            labels = [('最低基础伤害', '最高基础伤害', '基础伤害', ' HP'),
-                      ('力量需求', None, '力量需求', ' 点'), ('攻击耗时', None, '基础攻击耗时', ' 回合'),
-                      ('命中倍率', None, '基础命中倍率', ' 倍'), ('常规减伤', None, '基础减伤', ' HP')]
+                metrics = {row['id']: row for row in base_equipment_rows(session.values, item['key'], level, item.get('tier') or 3)}
+            labels = [('damage_min', 'damage_max', '基础伤害', ' HP'),
+                      ('strength_requirement', None, '力量需求', ' 点'), ('attack_delay', None, '基础攻击耗时', ' 回合'),
+                      ('accuracy_multiplier', None, '基础命中倍率', ' 倍'), ('armor_defense', None, '基础减伤', ' HP')]
             for low, high, label, unit in labels:
                 if low in metrics:
-                    value = metrics[low] + '–' + metrics[high] if high and high in metrics else metrics[low]
+                    value = metrics[low]['value']
+                    if high in metrics:
+                        value += '–' + metrics[high]['value']
                     lines.append(label + ' ' + value + unit)
-            if item.get('level_known') and '力量需求' in metrics and float(metrics['力量需求']) > hero['strength']:
+            need = metrics.get('strength_requirement', {}).get('raw')
+            if item.get('level_known') and need is not None and need > hero['strength']:
                 strength_note = ' 基础力量低于装备基础需求；若总力量仍不足，上述基础值未计力量不足惩罚。'
             if not item.get('level_known'):
                 lines.append('等级未知：以上为+0基础参考。')

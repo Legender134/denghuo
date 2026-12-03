@@ -1,4 +1,5 @@
 import unittest
+from unittest.mock import patch
 
 from companion.engine import Catalog
 from companion.rules import NumericRules
@@ -758,6 +759,16 @@ class MonsterReferenceTests(unittest.TestCase):
     def test_version_mismatch_does_not_apply_current_enemy_rules(self):
         from types import SimpleNamespace
         self.assertIsNone(monster_record(SimpleNamespace(data={'version':'4.0.1','commit':'old'}),'actors.mobs.rat'))
+
+    def test_goo_attack_table_is_only_built_for_an_unmatched_catalog(self):
+        from companion.values import table
+        with patch('companion.values.table', wraps=table) as built:
+            self.detail('goo')
+            self.assertNotIn('粘咕攻击阶段', [call.args[0] for call in built.call_args_list])
+        with patch.dict(self.values.catalog.data, version='4.0.1', commit='old'):
+            blocks = self.detail('goo')['blocks']
+        legacy = next(block for block in blocks if block['title'] == '粘咕攻击阶段')
+        self.assertEqual([row[1:3] for row in legacy['rows']], [['1–8','3–24'],['1–12','3–36']])
 
     def test_inherited_bandit_stats_and_elemental_enemy_branch(self):
         bandit = self.stats('bandit')

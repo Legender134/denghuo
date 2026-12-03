@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from functools import cached_property
 from decimal import Decimal, ROUND_HALF_EVEN
 from pathlib import Path
 import re
@@ -113,6 +114,8 @@ class Catalog:
         self.tiers = self.data["tiers"]
         self.entries = [{**row, "description": clean_text(row["description"]), "name": clean_text(row["name"])} for row in self.data["entries"]]
         self.entry_index = {row['id']: row for row in self.entries}
+        class_ids = self.data.get('numeric_class_ids')
+        self.numeric_class_ids = frozenset(class_ids) if class_ids is not None else None
         enemies = set(self.data.get('enemy_ids', []))
         for row in self.entries:
             identity = row['id']
@@ -128,6 +131,11 @@ class Catalog:
             names[row['name']] = names.get(row['name'], 0) + 1
         for row in self.entries:
             row['display_hint'] = self.entry_variant(row) if names[row['name']] > 1 else ''
+
+    @cached_property
+    def fixed_recipes(self):
+        from .alchemy import build_fixed_recipes
+        return build_fixed_recipes(self)
 
     def entry_variant(self, row):
         """Disambiguate equal game names without exposing implementation class names."""
@@ -514,6 +522,7 @@ def analyze(game, catalog: Catalog, level=None, reveal=False):
     elif blocked:
         tips = [row for row in tips if row["id"] in ("critical_hp", "paralysis", "burning", "ooze", "corrosion", "dot", "pharmacophobia", "lost_inventory")]
     tips.sort(key=lambda row: {"critical": 0, "warning": 1, "info": 2}[row["severity"]])
+    energy = game.get("energy")
     version = game.get("version")
     compatibility = ""
     if isinstance(version, int) and version > 0 and version != catalog.data["version_code"]:
@@ -528,7 +537,7 @@ def analyze(game, catalog: Catalog, level=None, reveal=False):
             "character_scene": character,
             "depth": depth, "branch": branch, "gold": number(game.get("gold")),
             "compatibility_warning": compatibility,
-            "energy": number(game.get("energy")), "version": game.get("version"),
+            "energy": energy if type(energy) is int and 0 <= energy <= 2147483647 else None, "version": game.get("version"),
             "challenges": [name for bit, name in CHALLENGES.items() if challenge_mask & bit],
             "challenges_known": type(game.get('challenges')) is int and 0 <= game['challenges'] <= 511,
             "challenges_mask": game['challenges'] if type(game.get('challenges')) is int and 0 <= game['challenges'] <= 511 else None,

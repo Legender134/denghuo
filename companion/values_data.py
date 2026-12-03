@@ -158,3 +158,30 @@ TRINKETS = {
     'vialofblood': [('总治疗倍率', '1+.125*(L+1)', '倍')],
     'wondrousresin': [('诅咒法杖效果转正概率', '(.25+.25*L)*100', '%'), ('额外诅咒法杖效果概率', '(.125+.125*L)*100', '%')],
 }
+
+# Stable identities shared by equipment detail, comparisons and investment branches.
+EQUIPMENT_METRICS = {
+    'damage_min': ('最低基础伤害', 'HP'),
+    'damage_max': ('最高基础伤害', 'HP'),
+    'strength_requirement': ('力量需求', '点'),
+    'strength_deficit': ('力量缺口', '点'),
+    'extra_strength_damage': ('额外力量伤害', 'HP'),
+    'weapon_defense': ('武器额外减伤', 'HP'),
+    'sneak_allowed': ('力量与武器允许偷袭', ''),
+    'armor_defense': ('常规减伤', 'HP'),
+    'faith_defense': ('信念护体', 'HP'),
+    'armor_evasion_bonus': ('护甲强化闪避加值', '点'),
+    'armor_evasion_multiplier': ('护甲闪避惩罚倍率', '倍'),
+    'accuracy_multiplier': ('命中倍率', '倍'),
+    'move_speed_multiplier': ('移动速度倍率', '倍'),
+    'attack_delay': ('攻击耗时', '回合'),
+    'attack_reach': ('攻击距离', '格'),
+    'adjacent_accuracy': ('相邻投掷命中倍率', '倍'),
+    'ranged_accuracy': ('非相邻投掷命中倍率', '倍'),
+    'return_accuracy': ('回旋命中倍率', '倍'),
+    'target_throw_delay': ('目标投掷耗时', '回合'),
+    'empty_throw_delay': ('空格投掷耗时', '回合'),
+    'nonpit_throw_delay': ('非坑空格投掷耗时', '回合'),
+    'pit_throw_delay': ('坑空格投掷耗时', '回合'),
+    'ready_throw_delay': ('快速投掷就绪耗时', '回合'),
+}

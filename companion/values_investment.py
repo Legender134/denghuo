@@ -10,6 +10,7 @@ from .public_source_data import MISSILE_PUBLIC_TYPES
 CONTEXT_KEYS = ('hp','max_hp','hero_level','depth','target_hp','target_max_hp','enemy_exp','minor','major','charges')
 EXTRA_KEYS = {'investment_mode', 'character_scene', 'scene_ring_slot', 'combat_model', 'target_context', *(f'{key}_{side}' for side in ('a','b')
     for key in ('level_known','curse','ring_pair','ring_pair_level','ring_pair_curse','resin','infusion','hardened', *CONTEXT_KEYS))}
+CURSE_FAMILIES = ('weapon', 'armor', 'missile', 'wand', 'ring')
 FAMILIES = {'weapon':'items.weapon.melee.', 'armor':'items.armor.', 'wand':'items.wands.', 'ring':'items.rings.'}
 
 
@@ -54,15 +55,20 @@ def canonical_comparison(values, raw):
             if item not in allowed:raise ValueError('请核对'+('精通' if key=='mastery' else '强化')+'选项')
             if kind in ('wand','ring') and key=='mastery' and item!='0':raise ValueError('法杖和戒指不使用装备精通条件')
             result[key+'_'+side]=item
+        if kind in CURSE_FAMILIES and ('curse_'+side in raw or kind in ('wand','ring')):
+            curse = raw.get('curse_'+side, '0')
+            if curse not in ('0', '1', 'unknown'):
+                raise ValueError('请核对已知等级和诅咒状态')
+            result['curse_'+side] = curse
         if kind=='missile':
             known=raw.get('level_known_'+side,'0')
             if known not in ('0','1'):raise ValueError('请核对投掷武器的已知等级状态')
             result['level_known_'+side]=known
         if kind in ('wand','ring'):
-            for key,default,allowed in [('level_known','0',('0','1')),('curse','0',('0','1','unknown'))]:
-                item=raw.get(key+'_'+side,default)
-                if item not in allowed:raise ValueError('请核对已知等级和诅咒状态')
-                result[key+'_'+side]=item
+            known = raw.get('level_known_'+side, '0')
+            if known not in ('0', '1'):
+                raise ValueError('请核对已知等级和诅咒状态')
+            result['level_known_'+side] = known
             if kind=='ring':
                 result['ring_pair_'+side]=raw.get('ring_pair_'+side,'0')
                 if result['ring_pair_'+side] not in ('0','1'):raise ValueError('请明确是否组合另一枚同类型戒指')
@@ -146,7 +152,7 @@ def upgrade_path(raw, side, maximum):
             else:
                 # With no infusion, effect/hardening changes do not change grade.
                 # The effect itself is outside the base-stat comparison.
-                states.append((base+1,'0',hardened,0,'unknown' if kind=='missile' else '0'))
+                states.append((base+1,'0',hardened,0,('0' if curse=='0' else 'unknown') if kind=='missile' else '0'))
         states=list(dict.fromkeys(states))
         if any(displayed_upgrade_level(*state[:2],state[3])>100 for state in states):break
         path.append(states)
@@ -221,7 +227,8 @@ def context_for(raw, side, level, strength=None):
 
 
 def conditional_metrics(values, raw, side, level, *, strength=None, clear_curse=False):
-    from .values import integer_parameters
+    from .rules import Range
+    from .values import integer_parameters, metric
     identity=raw['id_'+side];kind=family(identity)
     params=context_for(raw,side,level,strength)
     if 'character_scene' in raw and clear_curse and strength is None:
@@ -251,9 +258,9 @@ def conditional_metrics(values, raw, side, level, *, strength=None, clear_curse=
         blocks=[]
         values.rings(identity,integer_parameters(params),blocks,set(),bonuses=bonuses)
         condition=('同类型两枚相加，另一枚等级与诅咒按所填条件固定' if pair else '单枚戒指')+'；本枚'+('保持诅咒分支；升级随机解咒未假定成功' if curse=='1' else '诅咒状态未确认' if curse=='unknown' else '无诅咒分支')+suffix
-        rows=[{'label':label,'value':'待确认' if state['value'] is None else str(state['value']),
+        rows=[{'id':key,'raw':state['value'],'label':label,'value':'待确认' if state['value'] is None else str(state['value']),
                'unit':'点','condition':'；'.join(filter(None,[condition,state['source'],'、'.join(state['missing'])]))}
-              for label,state in [('合计戒指效果等级',bonuses['buffed']),('未增强戒指效果等级',bonuses['unbuffed'])]]
+              for key,label,state in [('ring_effect_level','合计戒指效果等级',bonuses['buffed']),('ring_unbuffed_level','未增强戒指效果等级',bonuses['unbuffed'])]]
         for block in blocks:
             for cell in block.get('values',[]):rows.append({**cell,'condition':'；'.join(filter(None,[cell.get('condition'),block.get('note'),condition]))})
     else:
@@ -262,53 +269,73 @@ def conditional_metrics(values, raw, side, level, *, strength=None, clear_curse=
             if curse!='0' and block['title']!='法杖充能':continue
             for cell in block.get('values',[]):
                 rows.append({**cell,'condition':'；'.join(filter(None,[cell.get('condition'),block.get('note'),suffix.lstrip('；')]))})
-            columns=block.get('columns',[])
-            if columns and columns[0] in ('装备等级','法杖等级'):
-                selected=next((row for row in block.get('rows',[]) if str(row[0]).lstrip('+')==str(level)),None)
-                if not selected:continue
-                if identity.endswith('wandoffireblast'):
-                    charge=raw.get('charges_'+side,1)
-                    rows.append({'label':'本次焰浪基础伤害','value':str(selected[charge]),'unit':'HP','condition':f'消耗{charge}次充能；'+block.get('note','')+suffix})
-                elif identity.endswith('wandofcorrosion'):
-                    for label,value,unit in zip(columns[1:],selected[1:],('量','点')):
-                        rows.append({'label':label,'value':str(value),'unit':unit,'condition':'持续气体接触与目标抗性需核对'+suffix})
+            selected = block.get('selected_metrics', {})
+            if 'fireblast_damage_by_charge' in selected:
+                charge = raw.get('charges_'+side, 1)
+                rows.append(metric('本次焰浪基础伤害', Range(*selected['fireblast_damage_by_charge'][charge-1]), 'HP',
+                                   f'消耗{charge}次充能；'+block.get('note','')+suffix, metric_id='fireblast_damage'))
+            elif 'corrosion_volume' in selected:
+                for key, label, unit in (('corrosion_volume','气体量','量'), ('corrosion_strength','起始酸蚀强度','点')):
+                    rows.append(metric(label, selected[key], unit, '持续气体接触与目标抗性需核对'+suffix, metric_id=key))
         if curse!='0':rows.append({'label':'法杖效果','value':'诅咒随机效果' if curse=='1' else '诅咒状态未确认','unit':'','condition':'此分支不能使用正常法杖伤害；升级解咒有随机性，未假定成功'+suffix})
-    return list({row['label']:row for row in rows}.values())
+    return list({metric_key(row):row for row in rows}.values())
 
 
 def structured_physical(metrics):
-    units={'最低基础伤害':'HP','最高基础伤害':'HP','额外力量伤害':'HP','武器额外减伤':'HP','常规减伤':'HP','信念护体':'HP',
-        '力量需求':'点','力量缺口':'点','护甲强化闪避加值':'点','命中倍率':'倍','移动速度倍率':'倍','护甲闪避惩罚倍率':'倍','攻击耗时':'回合','攻击距离':'格'}
-    return [{'label':key,'value':value,'unit':units.get(key,''),'condition':'只在信念护体挑战生效' if key=='信念护体' else
-        '力量与装备限制；除力量来源外，未合并其他戒指、天赋与临时战斗效果' if key in ('攻击耗时','命中倍率','移动速度倍率','护甲闪避惩罚倍率','护甲强化闪避加值') else
-        '按所填有效力量；伤害与随机减伤范围未计目标防御或抗性'} for key,value in metrics.items()]
+    from .values import equipment_metric
+    modifiers = ('attack_delay', 'accuracy_multiplier', 'move_speed_multiplier', 'armor_evasion_multiplier', 'armor_evasion_bonus')
+    return [equipment_metric(key, value,
+                '只在信念护体挑战生效' if key == 'faith_defense' else
+                '力量与装备限制；除力量来源外，未合并其他戒指、天赋与临时战斗效果' if key in modifiers else
+                '按所填有效力量；伤害与随机减伤范围未计目标防御或抗性')
+            for key, value in metrics.items()]
+
+
+def metric_raw(rows, identity):
+    return next((row.get('raw') for row in rows if row.get('id') == identity), None)
+
+
+def metric_key(cell):
+    # Older, presentation-only cells still align by their existing label.
+    return cell.get('id') or cell['label']
 
 
 def metric_difference(before, after):
-    try:return f'{float(after)-float(before):+g}'
-    except (TypeError,ValueError):return '见范围 / 条件'
+    if type(before) in (int, float) and type(after) in (int, float):
+        return f'{after-before:+g}'
+    return '见范围 / 条件'
 
 
 def comparison_rows(choices):
-    maps=[{cell['label']:cell for cell in choice[phase+'_metrics']} for choice in choices for phase in ('current','upgraded')]
-    rows=[]
-    for label in dict.fromkeys(key for cells in maps for key in cells):
-        cells=[items.get(label) for items in maps];present=[cell for cell in cells if cell]
-        unit=present[0]['unit']
-        comparable=cells[0] and cells[2] and cells[0]['unit']==cells[2]['unit']
-        conditions=list(dict.fromkeys(c['condition'] for c in present if c.get('condition')))
-        rows.append({'label':label,'values':[c['value'] if c else '不适用 / 未核对' for c in cells],
-                     'difference':metric_difference(cells[0]['value'],cells[2]['value']) if comparable else '不适用',
-                     'unit':unit,'condition':'；'.join(conditions),
-                     'conditions':[c.get('condition','') if c else '此装备没有已核对的同名效果' for c in cells]})
+    maps = [{metric_key(cell): cell for cell in choice[phase+'_metrics']}
+            for choice in choices for phase in ('current', 'upgraded')]
+    rows = []
+    for key in dict.fromkeys(key for cells in maps for key in cells):
+        cells = [items.get(key) for items in maps]
+        present = [cell for cell in cells if cell]
+        first = present[0]
+        comparable = cells[0] and cells[2] and cells[0]['unit'] == cells[2]['unit']
+        conditions = list(dict.fromkeys(c['condition'] for c in present if c.get('condition')))
+        rows.append({'label': first['label'], **({'id': first['id']} if 'id' in first else {}),
+                     'values': [c['value'] if c else '不适用 / 未核对' for c in cells],
+                     'raw': [c.get('raw') if c else None for c in cells],
+                     'difference': metric_difference(cells[0].get('raw'), cells[2].get('raw')) if comparable else '不适用',
+                     'unit': first['unit'], 'condition': '；'.join(conditions),
+                     'conditions': [c.get('condition','') if c else '此装备没有已核对的同名效果' for c in cells]})
     return rows
 
 
 def phase_changes(current, planned):
-    before={cell['label']:cell for cell in current}
-    return [{'label':cell['label'],'before':before.get(cell['label'],{}).get('value','未核对'),'after':cell['value'],
-             'difference':metric_difference(before.get(cell['label'],{}).get('value'),cell['value']),
-             'unit':cell['unit'],'condition':cell.get('condition','')} for cell in planned]
+    before = {metric_key(cell): cell for cell in current}
+    rows = []
+    for cell in planned:
+        prior = before.get(metric_key(cell), {})
+        rows.append({'label': cell['label'], **({'id': cell['id']} if 'id' in cell else {}),
+                     'before': prior.get('value', '未核对'), 'after': cell['value'],
+                     'raw': [prior.get('raw'), cell.get('raw')],
+                     'difference': metric_difference(prior.get('raw'), cell.get('raw')),
+                     'unit': cell['unit'], 'condition': cell.get('condition','')})
+    return rows
 
 
 def compare_conditional(values, raw):

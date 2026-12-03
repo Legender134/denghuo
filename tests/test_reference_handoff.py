@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 from companion.decisions import context_actions
 from companion.native_host import binding_token
 from companion.native_manager import NativeManager
-from test_native_controllers import ControllerFixture
+from tests.test_native_controllers import ControllerFixture
 
 
 class ReferenceHandoffTests(ControllerFixture):

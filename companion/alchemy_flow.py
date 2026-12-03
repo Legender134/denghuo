@@ -182,9 +182,10 @@ def validate_plan(raw):
     return copy.deepcopy(raw)
 
 
-def resource_catalog(catalog):
+def resource_catalog(catalog, *, fixed=None):
     ids = {row['id']: row for row in catalog.entries}
-    fixed = recipe_list(catalog)
+    if fixed is None:
+        fixed = recipe_list(catalog)
     relevant = {row['output'] for row in fixed} | {i['id'] for row in fixed for i in row['inputs']} | set(SEED_POTIONS)
     relevant |= {item_id('bombs/' + out) for _, out, _ in BOMBS} | {item_id(i) for i, _, _ in BOMBS}
     relevant |= {item_id('food/' + name) for name in ('Blandfruit', 'Food', 'Pasty', 'PhantomMeat', 'MysteryMeat', 'StewedMeat', 'ChargrilledMeat', 'FrozenCarpaccio', 'MeatPie')}
@@ -221,9 +222,11 @@ def resource_catalog(catalog):
                                for i in sorted(relevant) if i in ids]}
 
 
-def family_list(catalog):
-    fixed = recipe_list(catalog)
-    resources = resource_catalog(catalog)
+def family_list(catalog, *, fixed=None, resources=None):
+    if fixed is None:
+        fixed = recipe_list(catalog)
+    if resources is None:
+        resources = resource_catalog(catalog, fixed=fixed)
     fields = {
         'resin': [('source_keys', 'instance-list', 'wands')], 'liquid-metal': [('source_keys', 'instance-list', 'missiles')],
         'trinket-catalyst': [('source_key', 'instance', 'catalyst'), ('selection', 'selection', None)],
@@ -275,6 +278,7 @@ def metal_quantity(quantity, tier, default_quantity, level, durability):
     """Mirror float compound assignments and Java Math.round(float)."""
     per = f(5 * (tier + 1))
     if default_quantity != 3:
+        # SPD 4.0.2 的 LiquidMetal.java 在此覆盖前面的阶数系数；必须保持赋值，不可改为 *=。
         per = f(f(3) / default_quantity)
     per = f(per * math.pow(f(1.35), min(5, level)))
     equivalent = f(quantity - 1)
@@ -289,7 +293,10 @@ class Ledger:
         self.rows = copy.deepcopy(args['resources'])
         self.energy = args['energy']
         self.steps, self.outputs, self.pending, self.boundaries = [], [], [], []
-        self.fixed = {row['id']: row for row in recipe_list(catalog)}
+        recipes = recipe_list(catalog)
+        self.fixed = {row['id']: row for row in recipes}
+        self.groups = resource_catalog(catalog, fixed=recipes)
+        self.families = {row['id']: row for row in family_list(catalog, fixed=recipes, resources=self.groups)}
         self.producers = {}
         for row in self.fixed.values():
             self.producers.setdefault(row['output'], []).append({'recipe': row['id'], 'choices': {}})
@@ -297,7 +304,7 @@ class Ledger:
         for ingredient, output, _ in BOMBS:
             self.producers[item_id('bombs/' + output)] = [{'recipe': 'enhance-bomb', 'choices': {'ingredient_id': item_id(ingredient)}}]
         # Alternative materials stay explicit; never silently spend a valuable potion.
-        groups = resource_catalog(catalog)
+        groups = self.groups
         for recipe, output, fields in (
                 ('alchemize', 'spells/Alchemize', (('seed_id', 'seeds'), ('stone_id', 'stones'))),
                 ('unstable-brew', 'potions/brews/UnstableBrew', (('potion_id', 'potions'), ('seed_id', 'seeds'))),
@@ -313,15 +320,17 @@ class Ledger:
                                        ('liquid-metal', 'LiquidMetal', 'items.weapon.missiles.')):
             self.producers[item_id(output)] = [{'recipe': recipe, 'choices': {'source_keys': [r['key']]}}
                                               for r in self.rows if r['id'].startswith(prefix)]
-        self.spent = Counter()
         self.visiting = []
         self.target = None
 
-    def clone(self):
+    def fork(self):
+        """Share read-only recipe indexes and isolate all simulation state."""
         result = copy.copy(self)
-        for name in ('rows', 'steps', 'outputs', 'pending', 'boundaries', 'spent', 'visiting'):
+        for name in ('rows', 'steps', 'outputs', 'pending', 'boundaries', 'visiting'):
             setattr(result, name, copy.deepcopy(getattr(self, name)))
         return result
+
+    clone = fork
 
     def selected(self, selection, prefix=None):
         keys = selection.get('source_keys', [selection['source_key']] if 'source_key' in selection else [])
@@ -329,8 +338,9 @@ class Ledger:
             raise Need(prefix or 'item', 1, 0, '请选择具体库存实例', True)
         rows = []
         for stock_key in keys:
-            row = next((r for r in self.rows if r['key'] == stock_key and r['quantity'] > 0), None)
-            if row is None:
+            # Original stock precedes planned output. An exhausted selection stays exhausted.
+            row = next((r for r in self.rows if r['key'] == stock_key), None)
+            if row is None or not row['quantity']:
                 raise Need(stock_key, 1, 0, '所选实例不存在或已被其他目标消耗')
             if prefix and not row['id'].startswith(prefix):
                 raise ValueError('所选实例不属于此配方材料')
@@ -353,14 +363,16 @@ class Ledger:
                     'cost': row['cost'], 'state': {}, 'source': row['source']}
         meta = next((r for r in DYNAMIC if r[0] == recipe), None)
         if meta is None: raise ValueError('此配方尚未收录；固定条件仍可保存和导出')
-        expected = {field['key'] for row in family_list(self.catalog) if row['id'] == recipe for field in row['choices']}
+        expected = {field['key'] for field in self.families[recipe]['choices']}
         if set(selection) - expected - ({'source_key'} if 'source_keys' in expected else set()):
             raise ValueError('此配方不使用这些动态选择')
         spec = {'inputs': [], 'output': item_id(meta[3]), 'yield': 1, 'cost': 0, 'state': {},
                 'source': next((r['source'] for r in self.catalog.data.get('alchemy_families', []) if r['family'] == meta[2]), {})}
-        groups = resource_catalog(self.catalog)
+        groups = self.groups
         def inp(identity, amount=1, **extra):
             spec['inputs'].append({'id': identity, 'quantity': amount, **extra})
+        def whole(row):
+            inp(row['id'], row['quantity'], key=row['key'], whole=True, _row=row)
         if recipe in ('resin', 'liquid-metal'):
             rows = self.selected(selection, 'items.wands.' if recipe == 'resin' else 'items.weapon.missiles.')
             produced, unresolved, bounds = 0, [], [0, 0]
@@ -405,7 +417,7 @@ class Ledger:
                 if recipe == 'liquid-metal' and all(state.get(n) is not None for n in ('level', 'tier', 'default_quantity')):
                     for index, durability in enumerate((0, 100)):
                         bounds[index] += metal_quantity(row['quantity'], state['tier'], state['default_quantity'], state['level'], durability)
-                inp(row['id'], row['quantity'], key=row['key'], whole=True)
+                whole(row)
             spec['yield'] = None if unresolved else produced
             if recipe == 'liquid-metal' and unresolved and all(r['state'].get('level') is not None and
                     (r['id'] in MISSILE_PUBLIC_TYPES or all(r['state'].get(n) is not None for n in ('tier', 'default_quantity'))) for r in rows):
@@ -422,12 +434,11 @@ class Ledger:
                 if len(candidates) != 1:
                     raise Need(row['id'], 1, 0, '触媒升级需在前置选择中指定一个已显示的饰物选项', True)
                 identity, chain = candidates[0]
-                output_key, _ = self.craft(chain['recipe'], chain['choices'], 1, expected=identity)
-                row = next(r for r in self.rows if r['key'] == output_key)
+                row, _ = self.craft(chain['recipe'], chain['choices'], 1, expected=identity)
             if row['id'] not in groups['trinkets']: raise ValueError('占位或随机饰物不能作为已确定的升级对象')
             if row['quantity'] != 1: raise ValueError('每件饰物需作为独立实例登记，数量为1')
             level, goal = row['state'].get('level'), selection.get('target_level')
-            inp(row['id'], 1, key=row['key'], whole=True)
+            whole(row)
             spec.update(output=row['id'], once=True, state=copy.deepcopy(row['state']))
             if level is None or goal is None:
                 spec.update({'yield': None, 'cost': None, 'pending': ['初始等级与目标等级'], 'boundary': '每次只提升一级，按具体饰物逐级收费'})
@@ -451,7 +462,7 @@ class Ledger:
             if stage == 'unrolled' and options:
                 raise ValueError('未付费触媒不能附带已生成四选项')
             spec.update(once=True, output=None, cost=0 if stage == 'awaiting_choice' else 6)
-            inp(row['id'], 1, key=row['key'], whole=True)
+            whole(row)
             choice = selection.get('selection')
             if stage == 'awaiting_choice' and options and choice is not None:
                 selected = options[choice]
@@ -519,12 +530,12 @@ class Ledger:
         return spec
 
     def take(self, requirement, amount):
-        matches = [r for r in self.rows if r['id'] == requirement['id']
-                   and ('key' not in requirement or r['key'] == requirement['key'])
-                   and ('cooked' not in requirement or r['state'].get('cooked') == requirement['cooked'])]
+        matches = ([requirement['_row']] if requirement.get('whole') else
+                   [r for r in self.rows if r['id'] == requirement['id']
+                    and ('cooked' not in requirement or r['state'].get('cooked') == requirement['cooked'])])
         available = sum(r['quantity'] - r['reserve'] for r in matches)
         if requirement.get('whole'):
-            if len(matches) != 1 or matches[0]['reserve'] or matches[0]['quantity'] != amount:
+            if matches[0]['reserve'] or matches[0]['quantity'] != amount:
                 raise Need(requirement['id'], amount, 0, '整堆或原物品必须完整可用，不能拆堆虚构保留量')
         if available < amount:
             shortage = amount - available
@@ -555,14 +566,13 @@ class Ledger:
             spend = min(left, row['quantity'] - row['reserve'])
             if spend:
                 row['quantity'] -= spend
-                self.spent[row['key']] += spend
                 consumed.append({'key': row['key'], 'id': row['id'], 'quantity': spend, 'origin': row['origin'], 'state': copy.deepcopy(row['state'])})
                 left -= spend
             if not left: break
         return consumed
 
     def craft(self, recipe, selection, quantity, expected=None, prepared=None):
-        if not quantity: return [], 0
+        if not quantity: return None, 0
         spec = prepared if prepared is not None else self.spec(recipe, selection, quantity)
         if expected is not None and (spec['output'] != expected or spec['yield'] is None):
             raise Need(expected, quantity, 0, '所选前置配方不能保证所需材料身份或产量', True)
@@ -576,7 +586,8 @@ class Ledger:
         cost = None if spec['cost'] is None else spec['cost'] * batches
         if cost is None:
             raise Need('energy', 1, 0, '费用所需状态未确认，不能猜测消耗', True,
-                       pending=copy.deepcopy(spec.get('pending', [])), inputs=copy.deepcopy(spec['inputs']))
+                       pending=copy.deepcopy(spec.get('pending', [])),
+                       inputs=[{k: v for k, v in req.items() if k != '_row'} for req in spec['inputs']])
         inputs = []
         for requirement in spec['inputs']:
             inputs.extend(self.take(requirement, requirement['quantity'] * batches))
@@ -611,12 +622,12 @@ class Ledger:
             self.pending.extend({'target': self.target, 'condition': condition, 'recipe': recipe} for condition in spec['pending'])
         if spec.get('boundary'):
             self.boundaries.append({'target': self.target, 'recipe': recipe, 'message': spec['boundary']})
-        output_key = None
+        output_row = None
         if spec['output'] is not None and total is not None:
-            output_key = 'produced-' + str(len(self.steps))
-            self.rows.append({'key': output_key, 'id': spec['output'], 'quantity': total, 'reserve': 0,
-                              'origin': 'planned', 'state': copy.deepcopy(spec['state'])})
-        return output_key, total
+            output_row = {'key': 'produced-' + str(len(self.steps)), 'id': spec['output'], 'quantity': total,
+                          'reserve': 0, 'origin': 'planned', 'state': copy.deepcopy(spec['state'])}
+            self.rows.append(output_row)
+        return output_row, total
 
     def goal(self, target, quantity):
         self.target = target['key']
@@ -632,19 +643,18 @@ class Ledger:
                     reused += count
                     reused_output = {'id': identity, 'quantity': quantity, 'state': copy.deepcopy(row['state']), 'certainty': 'known'}
                     if reused == quantity: break
-        output_key, total = self.craft(target['recipe'], target['choices'], quantity - reused, prepared=preview)
+        output_row, total = self.craft(target['recipe'], target['choices'], quantity - reused, prepared=preview)
         output = self.steps[-1]['output'] if quantity > reused else reused_output
         allocated = quantity if total is not None else None
-        if output_key:
-            row = next(r for r in self.rows if r['key'] == output_key)
-            row['quantity'] -= quantity - reused
+        if output_row is not None:
+            output_row['quantity'] -= quantity - reused
         self.outputs.append({'target': target['key'], **copy.deepcopy(output),
                              'quantity': allocated, 'produced_quantity': total, 'from_surplus': reused,
                              'surplus': None if total is None else total - (quantity - reused),
                              **({'yield_bounds': copy.deepcopy(preview['yield_bounds'])} if 'yield_bounds' in preview else {})})
 
 
-def calculate(catalog, raw, values=None):
+def checked_ledger(catalog, raw, values):
     args = validate_plan(raw)
     # Current rule limits belong to calculation, not the structural reader:
     # older fixed plans must remain readable and editable without being clamped.
@@ -654,7 +664,6 @@ def calculate(catalog, raw, values=None):
             raise ValueError('法杖保存天赋点数必须为0–2的整数；未确认请留空')
     if args['recipe_version'] != VERSION:
         raise ValueError('此方案的炼金规则版本尚未核对，固定参数仍保留')
-    recipe_list(catalog)  # Enforce pinned catalog and source evidence.
     if (args['energy_origin'] == 'known' or any(r['origin'] == 'known' for r in args['resources'])) and args['reference_version'] != VERSION_CODE:
         raise ValueError('已知资源的参考版本不是官方4.0.2，请核对后明确手填')
     entries = {row['id'] for row in catalog.entries}
@@ -662,11 +671,19 @@ def calculate(catalog, raw, values=None):
         raise ValueError('库存包含未收录身份，不能推测隐藏资源')
     if any(row['id'] in NON_INVENTORY_IDS for row in args['resources']):
         raise ValueError('资料子条目、旧版残留或抽象类型不能登记为官方4.0.2库存物品；原条件保留')
-    ledger = Ledger(catalog, args, values)
+    return Ledger(catalog, args, values)
+
+
+def calculate(catalog, raw, values=None):
+    ledger = checked_ledger(catalog, raw, values)
+    return ledger.args, simulate(ledger, ledger.args)
+
+
+def simulate(ledger, args):
     targets, shortages, pending, requested_steps = [], [], [], []
     for target in args['targets']:
         requested = target['quantity']
-        trial = ledger.clone()
+        trial = ledger.fork()
         failure = None
         try:
             trial.goal(target, requested)
@@ -675,7 +692,7 @@ def calculate(catalog, raw, values=None):
         except Need as exc:
             failure = exc.detail
             requested_steps.extend(copy.deepcopy(trial.steps[len(ledger.steps):]))
-            family = next(row for row in family_list(catalog) if row['id'] == target['recipe'])
+            family = ledger.families[target['recipe']]
             yield_count = family.get('output_quantity', family.get('quantity'))
             estimated_batches = (requested + yield_count - 1) // yield_count if yield_count else None
             energy_cost = family.get('energy_cost', family.get('cost'))
@@ -688,7 +705,7 @@ def calculate(catalog, raw, values=None):
             # Monotone feasibility with fixed choices, at most 31 probes.
             while low < high:
                 mid = (low + high + 1) // 2
-                probe = ledger.clone()
+                probe = ledger.fork()
                 try:
                     probe.goal(target, mid)
                     low = mid
@@ -702,10 +719,10 @@ def calculate(catalog, raw, values=None):
                 pending.append({'target': target['key'], 'condition': failure['reason'], 'recipe': target['recipe']})
         targets.append({**copy.deepcopy(target), 'requested_quantity': requested, 'planned_quantity': affordable,
                         'within_budget': affordable == requested, 'shortfall': requested - affordable})
-    materials = [{**copy.deepcopy(row), 'spent': ledger.spent[row['key']],
-                  'remaining': next(r['quantity'] for r in ledger.rows if r['key'] == row['key']),
-                  'spendable_remaining': next(r['quantity'] - r['reserve'] for r in ledger.rows if r['key'] == row['key'])}
-                 for row in args['resources']]
+    # Original rows stay in input order; each craft appends its own output row.
+    materials = [{**copy.deepcopy(row), 'spent': row['quantity'] - current['quantity'],
+                  'remaining': current['quantity'], 'spendable_remaining': current['quantity'] - row['reserve']}
+                 for row, current in zip(args['resources'], ledger.rows)]
     result = {'kind': 'alchemy', 'format': 2, 'version': VERSION, 'commit': COMMIT, 'params': args,
               'targets': targets, 'requested_steps': requested_steps, 'steps': ledger.steps, 'materials': materials, 'outputs': ledger.outputs,
               'surplus': [copy.deepcopy(r) for r in ledger.rows if r['origin'] == 'planned' and r['quantity']],
@@ -719,7 +736,7 @@ def calculate(catalog, raw, values=None):
                            '未知产量或随机身份不会成为后续步骤的确定材料；手填条件是明确假设。',
                            '能量输入为本次明确可用总量；存档带入的Dungeon能量不自动计入未确认可用的炼金工具包。']}
     result['complete'] = result['within_budget'] and not result['pending_conditions'] and all(o['certainty'] == 'known' for o in ledger.outputs)
-    return args, result
+    return result
 
 
 def discover(catalog, raw, values=None):
@@ -728,12 +745,12 @@ def discover(catalog, raw, values=None):
     base.pop('targets', None)
     base.setdefault('format', 2); base.setdefault('recipe_version', VERSION); base.setdefault('chains', {})
     # Reject bad shared input once; an ineligible first item must not abort all families.
-    calculate(catalog, {**base, 'targets': [{'key': 'check', 'recipe': 'potion-healing', 'quantity': 0, 'choices': {}}]}, values)
+    template = checked_ledger(catalog, {**base, 'targets': [{'key': 'check', 'recipe': 'potion-healing', 'quantity': 0, 'choices': {}}]}, values)
     rows = []
-    groups = resource_catalog(catalog)
-    for family in family_list(catalog):
+    groups = template.groups
+    stock = [r for r in template.rows if r['quantity'] > r['reserve']]
+    for family in template.families.values():
         target = {'key': 'discovery', 'recipe': family['id'], 'quantity': 1, 'choices': {}}
-        stock = [r for r in base.get('resources', []) if r['quantity'] > r['reserve']]
         for field in family['choices']:
             name, group = field['key'], field['group']
             if field['type'] in ('instance', 'instance-list'):
@@ -785,9 +802,9 @@ def discover(catalog, raw, values=None):
             elif field['type'] == 'level' and 'source_key' in target['choices']:
                 state = next(r['state'] for r in stock if r['key'] == target['choices']['source_key'])
                 if state.get('level') is not None: target['choices'][name] = state['level'] + 1
-        params = {**base, 'targets': [target]}
+        params = {**template.args, 'targets': [target]}
         try:
-            _, result = calculate(catalog, params, values)
+            result = simulate(template.fork(), params)
         except ValueError as exc:
             rows.append({'id': family['id'], 'name': family['name'], 'choices': family['choices'], 'target': target,
                          'craftable': False, 'complete': False, 'steps': [], 'shortages': [],

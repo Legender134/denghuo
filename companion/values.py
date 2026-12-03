@@ -6,7 +6,7 @@ import re
 import struct
 
 from .rules import Formula, NumericRules, PREFIX, Range, UnknownFormula, display, key_for
-from .values_data import FIXED, DURATION_EFFECTS, TRINKETS
+from .values_data import FIXED, DURATION_EFFECTS, TRINKETS, EQUIPMENT_METRICS
 from .values_abilities import add_advanced_values
 from .values_decisions import add_operation_values
 from .values_resources import add_resource_values
@@ -115,9 +115,20 @@ def rounded(value):
     return math.floor(value + .5)
 
 
-def metric(label, value, unit='', condition=''):
+def metric(label, value, unit='', condition='', *, metric_id=None):
     text = display(value) if isinstance(value, (int, float, Range)) else str(value)
-    return {'label': label, 'value': text, 'unit': unit, 'condition': condition}
+    raw = [value.low, value.high] if isinstance(value, Range) else value if type(value) in (int, float) else None
+    row = {'label': label, 'value': text, 'raw': raw, 'unit': unit, 'condition': condition}
+    if metric_id is not None:
+        row['id'] = metric_id
+    return row
+
+
+def equipment_metric(identity, value, condition=''):
+    label, unit = EQUIPMENT_METRICS[identity]
+    if isinstance(value, (list, tuple)):
+        value = Range(*value)
+    return metric(label, '待确认' if value is None else value, unit, condition, metric_id=identity)
 
 
 def block(title, rows, note=''):
@@ -312,24 +323,22 @@ class PlayerValues:
                 if copied.get('columns'):
                     copied['columns'] = [x.replace('L','装备等级').replace('C=','消耗').replace('伤害','充能 · 伤害') if x.startswith('C=') else x.replace('L','装备等级') for x in copied['columns']]
                     requested.add('level')
-                    if copied['title']=='戒指效果表':
-                        copied['note']='只佩戴一枚戒指，分别列出正常与诅咒状态。'
-                    elif copied['title']=='护甲基础减伤':
+                    if copied['title']=='护甲基础减伤':
                         copied['note']='无刻印、强化和精通药剂；信念护体挑战单列。'
                     selected=next((n for n,row in enumerate(copied.get('rows',[])) if str(row[0]).lstrip('+')==str(p['level'])),None)
                     if selected is not None:
                         copied['selected_row']=selected
                         if copied['title'] in ('装备等级数值表','护甲基础减伤'):
-                            selected_values=copied['rows'][selected]
-                            result.insert(0,block(f'当前 {p["level"]:+d} 装备数值',[metric(label,selected_values[n],'点' if '力量' in label else 'HP') for n,label in enumerate(copied['columns'][1:],1)],copied['note']))
+                            cells = [equipment_metric(key, value) for key, value in copied['selected_metrics'].items()]
+                            result.insert(0, block(f'当前 {p["level"]:+d} 装备数值', cells, copied['note']))
                         elif copied['title']=='力量需求':
                             current=next((b for b in result if b['title']==f'当前 {p["level"]:+d} 装备数值'),None)
-                            if current:current['values'].append(metric('力量需求',copied['rows'][selected][1],'点','无精通药剂、诅咒及其他特殊修正'))
+                            if current:current['values'].append(equipment_metric('strength_requirement',copied['selected_metrics']['strength_requirement'],'无精通药剂、诅咒及其他特殊修正'))
                 units={'初始生命':'HP','初始最大生命':'HP','基础伤害范围':'HP','基础减伤范围':'HP','基础命中':'点','基础闪避':'点','闪避':'点','力量需求':'点','基础经验':'经验','经验等级上限':'级','装备阶数':'阶','基础速度倍率':'倍','持续时间':'回合','基础持续时间':'回合','基础进食时间':'回合','饮用时间':'回合','阅读时间':'回合','基础更新间隔':'回合','基础饱食恢复量':'点','进入饥饿的饱食值':'点','饥饿掉血的饱食值':'点'}
                 copied['values'] = [{**v,'unit':units.get(v['label'],''),'condition':''} for v in copied.get('values', []) if v['label']!='内部等级上限']
                 for value in copied['values']:
                     if value['label']=='基础掉落概率':
-                        value.update(label='通用随机掉落率',value=display(float(value['value'])*100),unit='%',condition='不含固定奖励、首领奖励或特殊掉落；实际掉落还受其他效果影响')
+                        value.update(label='通用随机掉落率',value=display(value['raw']*100),raw=value['raw']*100,unit='%',condition='不含固定奖励、首领奖励或特殊掉落；实际掉落还受其他效果影响')
                 if any(re.search(r'[A-Za-z_]{3,}',v['label']) for v in copied['values']):
                     copied['values']=[v for v in copied['values'] if not re.search(r'[A-Za-z_]{3,}',v['label'])]
                 if copied.get('rows') or copied.get('values'):
@@ -355,8 +364,8 @@ class PlayerValues:
                             break
             if identity.startswith('items.food.'):
                 rows=[]
-                for name,label,unit in [('energy','恢复饱食','点'),('TIME_TO_EAT','进食耗时','回合')]:
-                    if name in constants: rows.append(metric(label,constants[name],unit,'无进食天赋与挑战'))
+                for name, key, label, unit in [('energy','nutrition','恢复饱食','点'),('TIME_TO_EAT','eat_delay','进食耗时','回合')]:
+                    if name in constants: rows.append(metric(label,constants[name],unit,'无进食天赋与挑战',metric_id=key))
                 if rows: result.append(block('进食数值',rows))
             if identity.startswith('items.artifacts.') and '$' not in identity:
                 result.append(block('神器等级',[metric('最高显示等级',10,'级')]))
@@ -367,8 +376,9 @@ class PlayerValues:
                     '无精通药剂与强化的条件参考；精通与强化可在装备比较中填写。命中倍率不是最终命中概率；投掷路径受地形和实际目标影响，近战攻击距离不表示投掷射程。'))
             elif identity.startswith('items.weapon.') and not identity.startswith('items.weapon.missiles.') and '.ability' not in identity:
                 rows=[]
-                for name,label,unit in [('ACC','命中倍率','倍'),('DLY','攻击耗时','回合'),('RCH','攻击距离','格')]:
-                    if name in constants: rows.append(metric(label,constants[name],unit,'力量达标、无强化与其他修正'))
+                for name, key in [('ACC', 'accuracy_multiplier'), ('DLY', 'attack_delay'), ('RCH', 'attack_reach')]:
+                    if name in constants:
+                        rows.append(equipment_metric(key, constants[name], '力量达标、无强化与其他修正'))
                 if rows:result.append(block('攻击属性',rows))
             if identity.startswith('items.') and not entry.get('ability_owner'):
                 rows=[]
@@ -387,11 +397,18 @@ class PlayerValues:
         self.rings(identity, p, result, requested)
         self.combat_effects(identity, owner, p, result, requested)
         self.world_effects(identity, owner, p, result, requested)
+        if signed_equipment and identity.startswith(('items.armor.', 'items.weapon.melee.')):
+            requirement = next((cell for section in result for cell in section.get('values', ())
+                                if cell.get('id') == 'strength_requirement'), None)
+            if requirement is not None:
+                requested.add('strength')
+                result.append(block('力量条件', [equipment_metric('strength_deficit',
+                    max(0, requirement['raw'] - p['strength']), '按所填有效力量；无精通药剂')]))
         self.dot_effects(identity, p, result, requested, dot_missing)
         self.abilities(identity, entry, owner, p, result, requested)
         self.extra_effects(identity, entry, owner, p, result, requested)
         self.artifacts(identity, p, result, requested)
-        add_advanced_values(self, identity, p, result, requested)
+        add_advanced_values(self, identity, p, result, requested, enemy_reference=enemy_reference)
         if identity == 'items.potions.elixirs.elixirofaquaticrejuvenation':
             treatment = next(part for part in result if part['title'] == '水灵治疗')
             rate = next(value for part in result for value in part.get('values', [])
@@ -401,9 +418,6 @@ class PlayerValues:
         add_resource_values(identity, p, result, requested)
         if enemy_reference:
             add_monster_values(self,identity,p,result,requested)
-            if identity == 'actors.mobs.goo':
-                # The reviewed phase table includes these exact six statistics and conditions.
-                result[:] = [part for part in result if part['title'] != '粘咕攻击阶段']
         # State entries show the reviewed numeric effects of the associated skill.
         # This is a reference calculation, never a guess at an unseen active state.
         spell_states = {
@@ -427,7 +441,6 @@ class PlayerValues:
             # These are already numeric facts in the official descriptions. Surface them as cells.
             facts=[] if identity.startswith('actors.hero.spells.lifelinkspell') or identity in ('actors.mobs.slime','actors.mobs.causticslime') else description_numbers(entry.get('description',''))
             if facts: result.append(block('其他明确数值',facts))
-        requested.update(self.special_inputs(identity))
         validate_health_parameters(p, requested)
         alchemy_recipes = [row for row in self.catalog.data.get('alchemy_recipes', [])
                            if row['id'] in entry.get('alchemy_recipe_ids', [])]
@@ -621,14 +634,17 @@ class PlayerValues:
         if not identity.startswith('items.rings.ringof') or '$' in identity or identity.endswith('.ability'):
             return
         kind=identity.rsplit('.',1)[-1][6:]
-        formulas={
-            'accuracy': [('命中倍率','倍')], 'arcana': [('附魔/刻印强度倍率','倍')],
-            'elements': [('所受元素伤害倍率','倍')],
-            'energy': [('法杖充能速度','倍'),('神器充能速度','倍'),('英雄护甲充能速度','倍')],
-            'evasion': [('闪避倍率','倍')], 'furor': [('攻击速度倍率','倍')],
-            'haste': [('移动速度倍率','倍')], 'wealth': [('普通掉落概率倍率','倍')],
-            'might': [('最大生命倍率','倍')], 'sharpshooting': [('投掷耐久倍率','倍')],
+        multipliers = {
+            'accuracy': [('accuracy_multiplier', '命中倍率')], 'arcana': [('arcana_multiplier', '附魔/刻印强度倍率')],
+            'elements': [('element_damage_multiplier', '所受元素伤害倍率')],
+            'energy': [('wand_charge_speed', '法杖充能速度'), ('artifact_charge_speed', '神器充能速度'),
+                       ('armor_charge_speed', '英雄护甲充能速度')],
+            'evasion': [('evasion_multiplier', '闪避倍率')], 'furor': [('attack_speed_multiplier', '攻击速度倍率')],
+            'haste': [('move_speed_multiplier', '移动速度倍率')], 'wealth': [('drop_chance_multiplier', '普通掉落概率倍率')],
+            'might': [('max_hp_multiplier', '最大生命倍率')], 'sharpshooting': [('durability_multiplier', '投掷耐久倍率')],
         }
+        extras = {'might': ('strength_bonus', '力量增益', '点'), 'sharpshooting': ('missile_level_bonus', '投掷有效等级增益', '点'),
+                  'force': ('armed_damage_bonus', '持武器额外伤害', 'HP')}
         requested.add('level')
         force_tier=max(1,(p['strength']-8)/2)
         if force_tier>5:force_tier=5+(force_tier-5)/2
@@ -640,32 +656,31 @@ class PlayerValues:
             low=max(0,rounded(base_tier+bonus))
             high=max(0,rounded(5*(base_tier+1)+bonus*(base_tier+1)))
             extra=rounded(3+force_tier+bonus*(4+2*force_tier)/8)
-            return f'{low}–{high}',f'{low+extra}–{high+extra}'
+            return Range(low, high), Range(low + extra, high + extra)
 
         if bonuses is not None:
             for channel in bonuses.values():
                 value=channel['value']
                 if value is not None and (type(value) is not int or not -1000<=value<=1000):
                     raise ValueError('合计戒指效果等级需要是−1000–1000的整数')
-            def effect(label, unit, calculate, channel='buffed'):
+            def effect(key, label, unit, calculate, channel='buffed'):
                 state=bonuses[channel]
                 return metric(label, '待确认' if state['value'] is None else calculate(state['value']), unit,
-                              '、'.join(state['missing']) if state['missing'] else state['source'])
-            rows=[effect(label,unit,lambda bonus:ring_multiplier(kind,bonus),
+                              '、'.join(state['missing']) if state['missing'] else state['source'], metric_id=key)
+            rows=[effect(key,label,'倍',lambda bonus:ring_multiplier(kind,bonus),
                          'unbuffed' if kind=='sharpshooting' else 'buffed')
-                  for label,unit in formulas.get(kind,[])]
-            if kind in ('might','sharpshooting','force'):
-                label='力量增益' if kind=='might' else '投掷有效等级增益' if kind=='sharpshooting' else '持武器额外伤害'
-                rows.append(effect(label,'HP' if kind=='force' else '点',lambda bonus:bonus,
+                  for key,label in multipliers.get(kind,())]
+            if kind in extras:
+                rows.append(effect(*extras[kind],lambda bonus:bonus,
                                    'unbuffed' if kind=='might' else 'buffed'))
             if kind=='tenacity':
                 requested.update(('max_hp','hp'))
-                rows.append(effect('当前血量下的减伤','%',lambda bonus:100*(1-ring_multiplier(kind,bonus,p['max_hp'],p['hp']))))
+                rows.append(effect('health_damage_reduction','当前血量下的减伤','%',lambda bonus:100*(1-ring_multiplier(kind,bonus,p['max_hp'],p['hp']))))
                 rows[-1]['condition']+=f'；当前生命 {p["hp"]}/{p["max_hp"]}；负数表示增伤'
             if kind=='force':
                 requested.add('strength')
-                rows.extend([effect('普通徒手伤害','HP',lambda bonus:force_range(bonus)[0]),
-                             effect('拳击架势伤害','HP',lambda bonus:force_range(bonus)[1])])
+                rows.extend([effect('unarmed_damage','普通徒手伤害','HP',lambda bonus:force_range(bonus)[0]),
+                             effect('brawler_damage','拳击架势伤害','HP',lambda bonus:force_range(bonus)[1])])
                 rows[-2]['condition']+='；装备武力之戒且未使用武僧徒手能力；未计目标防御'
                 rows[-1]['condition']+='；决斗家拳击架势已开启；额外伤害按所填力量'
             if rows:
@@ -673,36 +688,43 @@ class PlayerValues:
                     f'有效力量 {p["strength"]}；根骨力量与神射耐久使用未增强等级，其他所列效果使用增强等级。'))
             return
 
-        levels=sorted(set([*range(11),p['level']]))
-        first_ring_section=len(result)
-        for label,unit in formulas.get(kind,[]):
-            result.append(table(label,['戒指等级','正常（'+unit+'）','诅咒（'+unit+'）'],[[f'{l:+d}',display(ring_multiplier(kind,l+1)),display(ring_multiplier(kind,min(0,l-2)))] for l in levels], '只佩戴一枚，无其他天赋或临时等级修正。'))
-        if kind in ('might','sharpshooting','force'):
-            label='力量增益' if kind=='might' else '投掷有效等级增益' if kind=='sharpshooting' else '持武器额外伤害'
-            result.append(table(label,['戒指等级','正常','诅咒'],[[f'{l:+d}',l+1,min(0,l-2)] for l in levels]))
-        if kind=='tenacity':
-            requested.update(('max_hp','hp'))
-            result.append(table('当前血量下的减伤',['戒指等级','正常减伤%','诅咒减伤%'],[[f'{l:+d}',display(100*(1-ring_multiplier(kind,l+1,p['max_hp'],p['hp']))),display(100*(1-ring_multiplier(kind,min(0,l-2),p['max_hp'],p['hp'])))] for l in levels], f'当前生命 {p["hp"]}/{p["max_hp"]}；负数表示增伤。'))
-        if kind=='force':
-            requested.add('strength')
-            rows=[]
+        levels = sorted(set([*range(11), p['level']]))
+        def ring_table(title, columns, keys, evaluate, note='', primary_labels=None, primary_unit=''):
+            rows = []
             for level in levels:
-                normal,brawler=force_range(level+1)
-                cursed,cursed_brawler=force_range(min(0,level-2))
-                rows.append([f'{level:+d}',normal,brawler,cursed,cursed_brawler])
-            result.append(table('徒手与拳击架势',['戒指等级','普通徒手伤害','拳击架势伤害','诅咒徒手伤害','诅咒拳击架势伤害'],rows,
-                f'有效力量 {p["strength"]}；只佩戴一枚，未加其他修正。诅咒不保证随升级解除；拳击架势需要决斗家主动开启。'))
+                cells = evaluate(level + 1, min(0, level - 2))
+                rows.append([f'{level:+d}', *(display(value) for value in cells)])
+                if level == p['level']:
+                    labels = primary_labels or [title + ' · ' + label for label in columns]
+                    primary = [metric(label, value, primary_unit, metric_id=key)
+                               for key, label, value in zip(keys, labels, cells)]
+            section = table(title, ['戒指等级', *columns], rows, note)
+            section.update(selected_row=levels.index(p['level']), primary_values=primary,
+                           summary_note=f'当前 {p["level"]:+d} · 单枚，无其他等级修正。')
+            result.append(section)
+            return section
 
-        for section in result[first_ring_section:]:
-            selected=levels.index(p['level'])
-            section['selected_row']=selected
-            row=section['rows'][selected]
-            section['primary_values']=[metric(section['title']+' · '+label,value)
-                for label,value in zip(section['columns'][1:],row[1:])]
-            section['summary_note']=f'当前 {p["level"]:+d} · 单枚，无其他等级修正。'
-            if kind=='tenacity': section['primary_values']=[metric(label,value,'%') for label,value in zip(('正常减伤','诅咒减伤'),row[1:])]
-            if kind=='tenacity': section['summary_note']=f'当前生命 {p["hp"]}/{p["max_hp"]}；负数表示增伤。\n'+section['summary_note']
-            elif kind=='force': section['summary_note']+=f' 有效力量 {p["strength"]}。'
+        for key, label in multipliers.get(kind, ()):
+            ring_table(label, ['正常（倍）', '诅咒（倍）'], [key, key + '_cursed'],
+                       lambda a, b: (ring_multiplier(kind, a), ring_multiplier(kind, b)), '只佩戴一枚，无其他天赋或临时等级修正。')
+        if kind in extras:
+            key, label, _ = extras[kind]
+            ring_table(label, ['正常', '诅咒'], [key, key + '_cursed'], lambda a, b: (a, b))
+        if kind == 'tenacity':
+            requested.update(('max_hp', 'hp'))
+            note = f'当前生命 {p["hp"]}/{p["max_hp"]}；负数表示增伤。'
+            section = ring_table('当前血量下的减伤', ['正常减伤%', '诅咒减伤%'],
+                                 ['health_damage_reduction', 'health_damage_reduction_cursed'],
+                                 lambda a, b: [100*(1-ring_multiplier(kind, n, p['max_hp'], p['hp'])) for n in (a, b)],
+                                 note, ['正常减伤', '诅咒减伤'], '%')
+            section['summary_note'] = note + '\n' + section['summary_note']
+        if kind == 'force':
+            requested.add('strength')
+            section = ring_table('徒手与拳击架势', ['普通徒手伤害', '拳击架势伤害', '诅咒徒手伤害', '诅咒拳击架势伤害'],
+                                 ['unarmed_damage', 'brawler_damage', 'unarmed_damage_cursed', 'brawler_damage_cursed'],
+                                 lambda a, b: (*force_range(a), *force_range(b)),
+                                 f'有效力量 {p["strength"]}；只佩戴一枚，未加其他修正。诅咒不保证随升级解除；拳击架势需要决斗家主动开启。')
+            section['summary_note'] += f' 有效力量 {p["strength"]}。'
 
     def combat_effects(self, identity, owner, p, result, requested):
         if not owner:return
@@ -759,7 +781,12 @@ class PlayerValues:
             elif identity=='items.weapon.enchantments.projecting':rows=[metric('近战额外攻击距离',1,'格','穿墙能力取决于攻击种类')]
             if rows:result.append(block('当前等级效果',rows,'无其他触发强度修正。'))
         if identity=='items.wands.wandofcorrosion':
-            requested.add('level');result.append(table('酸蚀法杖数值',['法杖等级','气体量','起始酸蚀强度'],[[f'{l:+d}',50+10*l,2+l] for l in sorted(set([*range(11),level]))]))
+            requested.add('level')
+            rows = [[f'{l:+d}', 50+10*l, 2+l] for l in sorted(set([*range(11),level]))]
+            section = table('酸蚀法杖数值', ['法杖等级','气体量','起始酸蚀强度'], rows)
+            selected = next(row for row in rows if row[0] == f'{level:+d}')
+            section['selected_metrics'] = {'corrosion_volume': selected[1], 'corrosion_strength': selected[2]}
+            result.append(section)
         if identity=='items.wands.wandofblastwave':
             requested.add('level');result.append(block('击退',[metric('中心击退力',level+3,'格'),metric('邻格击退力',rounded(1.5+level/2),'格')],'障碍、碰撞和体型会影响最终距离。'))
         if identity=='items.wands.wandoftransfusion':
@@ -879,9 +906,9 @@ class PlayerValues:
         if identity.startswith('items.armor.') and identity.endswith(('warriorarmor','magearmor','roguearmor','huntressarmor','duelistarmor','clericarmor')):
             from .values_decisions import armor_ranges
             requested.update(('tier','level'));t=p['tier'];low,high,challenge=armor_ranges(t,l)
-            rows=[metric('常规减伤',f'{low}–{high}','HP','使用转换前护甲的阶数；无强化、刻印与力量不足惩罚'),
-                  metric('信念护体',f'0–{challenge}','HP','只在此挑战生效；无其他修正'),
-                  metric('力量需求',8+2*t-math.floor((math.sqrt(8*max(0,l)+1)-1)/2),'点','无精通药剂')]
+            rows=[equipment_metric('armor_defense', (low, high), '使用转换前护甲的阶数；无强化、刻印与力量不足惩罚'),
+                  equipment_metric('faith_defense', (0, challenge), '只在此挑战生效；无其他修正'),
+                  equipment_metric('strength_requirement',8+2*t-math.floor((math.sqrt(8*max(0,l)+1)-1)/2),'无精通药剂')]
         if identity=='items.armor.glyphs.antimagic':rows=[metric('额外魔法减伤','0–0' if l<0 else f'{l}–{rounded(3+1.5*l)}','HP','仅对受此刻印影响的魔法；负等级在英雄刻印查询中按未生效处理')];requested.add('level')
         if identity=='items.armor.glyphs.flow':rows=[metric('水中移动速度倍率',1 if l<0 else 2+.5*l,'倍','英雄负等级护甲不触发此移动增益')];requested.add('level')
         if identity=='items.armor.glyphs.swiftness':rows=[metric('无近敌时移动速度倍率',1 if l<0 else 1.2+.04*l,'倍','英雄负等级护甲不触发此移动增益'),metric('近敌检查距离',3,'格','沿可通行路径')];requested.add('level')

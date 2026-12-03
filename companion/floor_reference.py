@@ -1,5 +1,5 @@
 """Captured floor items stay independent of the current hero and backpack."""
-from .native_workspace import plan_updated_text
+from .formatting import plan_updated_text
 
 
 def item_reference(item, floor):

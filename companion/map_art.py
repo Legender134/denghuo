@@ -33,12 +33,23 @@ def theme_for(level, depth, game=None):
 
 
 @lru_cache(maxsize=16)
-def image_data(filename):
+def atlas_bytes(filename):
     manifest = json.loads((ROOT/'data/map_atlas.json').read_text(encoding='utf8'))
     expected = manifest['files'].get(filename)
-    if not expected: return ''
+    if not expected or not filename.endswith('.png'):
+        raise KeyError(filename)
     raw = (ROOT/'web/map-atlas'/filename).read_bytes()
-    if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != expected: return ''
+    if len(raw) > 65536 or hashlib.sha256(raw).hexdigest() != expected:
+        raise ValueError('地图贴图校验失败')
+    return raw
+
+
+@lru_cache(maxsize=16)
+def image_data(filename):
+    try:
+        raw = atlas_bytes(filename)
+    except (KeyError, ValueError):
+        return ''
     return base64.b64encode(raw).decode('ascii')
 
 
@@ -74,4 +85,7 @@ def terrain_art(map_data, depth=1):
         items = image_data('items.png')
     except (OSError, ValueError, KeyError):
         atlas = water = items = ''
-    return {'frames': frames, 'atlas': atlas, 'water': water, 'items': items}
+    return {'frames': frames, 'atlas': atlas, 'water': water, 'items': items,
+            'atlas_url': '/map-atlas/tiles_'+theme+'.png' if atlas else '',
+            'water_url': '/map-atlas/water'+str(THEMES.index(water_theme))+'.png' if water else '',
+            'items_url': '/map-atlas/items.png' if items else ''}

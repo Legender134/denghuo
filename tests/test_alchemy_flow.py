@@ -1,5 +1,6 @@
 """Focused synthetic acceptance of the pinned 39 alchemy workflows."""
 import copy
+from collections import Counter
 import json
 from pathlib import Path
 import tempfile
@@ -102,6 +103,42 @@ class TargetAlchemyTests(unittest.TestCase):
         self.assertEqual(len(result['steps']), 1)
         self.assertEqual(result['outputs'][1]['from_surplus'], 1)
         self.assertEqual(result['energy']['spent'], 24)
+
+    def test_produced_keys_preserve_reserves_and_conserve_chained_and_shared_output(self):
+        seed, stone = 'plants.blindweed$seed', 'items.stones.stoneofintuition'
+        selection = {'seed_id': seed, 'stone_id': stone}
+        targets = [goal('alchemize', 1, selection), goal('alchemize', 2, selection, 'g2')]
+        for reserve in (0, 1):
+            with self.subTest(reserve=reserve):
+                result = self.run_plan(targets, [stock(seed, 1 + reserve, reserve, key='produced-1'), stock(stone)])
+                self.assertTrue(result['complete'])
+                self.assertEqual([row['remaining'] for row in result['materials']], [reserve, 0])
+                self.assertEqual([row['spent'] for row in result['materials']], [1, 1])
+                self.assertEqual([row['from_surplus'] for row in result['outputs']], [0, 2])
+                self.assertEqual([row['quantity'] for row in result['surplus']], [5])
+                self.assertEqual(result['steps'][0]['output']['quantity'],
+                                 sum(row['quantity'] for row in result['outputs'] + result['surplus']))
+
+        metal = 'items.liquidmetal'
+        missile = stock('items.weapon.missiles.throwingstone', 3, key='produced-2',
+                        state={'cursed': False, 'level': 0, 'durability': 100})
+        resources = [stock(metal, 1, reserve=1, key='produced-1'), missile]
+        chain = {metal: {'recipe': 'liquid-metal', 'choices': {'source_keys': ['produced-2']}}}
+        result = self.run_plan([goal('recipe-telekineticgrab'), goal('recipe-telekineticgrab', 2, key='g2')],
+                               resources, chains=chain)
+        self.assertTrue(result['complete'])
+        self.assertEqual([row['spent'] for row in result['materials']], [0, 3])
+        self.assertTrue(all(row['remaining'] >= row['reserve'] >= 0 for row in result['materials']))
+        made, used = Counter(), Counter()
+        for step in result['steps']:
+            made[step['output']['id']] += step['output']['quantity']
+            for row in step['inputs']:
+                if row['origin'] == 'planned':
+                    used[row['id']] += row['quantity']
+        for row in result['outputs'] + result['surplus']:
+            self.assertGreaterEqual(row['quantity'], 0)
+            used[row['id']] += row['quantity']
+        self.assertEqual(made, used)
 
     def test_one_strength_potion_and_reserves_cannot_satisfy_two_targets(self):
         result = self.run_plan([goal('potion-strength'), goal('recipe-elixirofmight', key='g2')],
@@ -437,6 +474,14 @@ class TargetAlchemyTests(unittest.TestCase):
         self.assertEqual(result['outputs'][0]['id'], options[0])
         self.assertEqual(result['outputs'][0]['state']['level'], 3)
         self.assertEqual(result['materials'][0]['spent'], 1)
+        self.assertEqual(result['surplus'], [])
+        # The chosen catalyst produces an instance with the same label and type as reserved stock.
+        reserved = stock(options[0], reserve=1, key='produced-1', state={'level': 2})
+        result = self.run_plan([target], [reserved, row], 24, chains=chain)
+        self.assertTrue(result['complete'])
+        self.assertEqual([r['remaining'] for r in result['materials']], [1, 0])
+        self.assertEqual(result['steps'][1]['inputs'][0]['origin'], 'planned')
+        self.assertEqual(result['outputs'][0]['state']['level'], 3)
         self.assertEqual(result['surplus'], [])
         row['state'] = {'catalyst_stage': 'unrolled'}
         result = self.run_plan([target], [row], 30, chains=chain)
