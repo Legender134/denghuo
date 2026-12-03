@@ -234,6 +234,7 @@ namespace Denghuo.Native {
         public bool Visible { get { return IsVisible; } }
         public bool TasksDirty { get { foreach (var pane in tasks.Values) if (pane.Dirty) return true; return false; } }
         public Dictionary<string,object> TaskRaw() { var raw = new Dictionary<string,object>(); foreach (var pair in tasks) if (pair.Value.Dirty) raw[pair.Key] = pair.Value.Raw(); return raw; }
+        public void RetryTaskEdits() { foreach (var pane in tasks.Values) pane.RetryEdit(); }
         public void FlushTasks() { foreach (var pane in tasks.Values) if (pane.Dirty) pane.Flush(); }
         public void SetTaskPlanMetadata(string page,string name,string note) { if(tasks.ContainsKey(page)) tasks[page].SetPlanMetadata(name,note); }
         public void RenderTask(Dictionary<string,object> data) { string page = Data.Text(data,"page",""); if (tasks.ContainsKey(page)) tasks[page].Render(data); QueueBriefFit(); }
@@ -306,7 +307,7 @@ namespace Denghuo.Native {
         public void Mount(string page,FrameworkElement pane) { if (page == "settings") {
             saveRoot.IsReadOnly=true; saveRoot.TextWrapping=TextWrapping.Wrap; saveRoot.AcceptsReturn=true;
             startup.SelectionChanged+=delegate { if(!rendering && !Host.Frozen) Host.Send("startup_surface","value",startup.SelectedIndex==0 ? "native" : "panel"); };
-            var connection = UI.Stack(UI.Text("连接更改立即应用；保存按钮仅保存跟随与快捷键。",13,UI.Muted),UI.Field("已应用的存档目录（可选择复制）",saveRoot),UI.Field("存档槽位",slot),top,UI.Field("启动时打开",startup),UI.Buttons(UI.Button("选择并连接存档目录…",delegate { using (var picker = new Forms.FolderBrowserDialog { Description = "选择包含 game1、game2 等文件夹的存档目录", SelectedPath=saveRoot.Text, ShowNewFolderButton = false }) { if (picker.ShowDialog(new NativeOwner(Handle)) == Forms.DialogResult.OK) Host.Send("directory","path",picker.SelectedPath); } }),UI.Button("刷新存档",delegate { Host.Send("refresh"); }),UI.Button("重新读取已应用连接",delegate { Host.Send("reload_connection"); })));
+            var connection = UI.Stack(UI.Text("连接更改立即应用；保存按钮仅保存跟随与快捷键。",13,UI.Muted),UI.Field("已应用的存档目录（可选择复制）",saveRoot),UI.Field("存档槽位",slot),top,UI.Field("启动时打开",startup),UI.Buttons(UI.Button("选择并连接存档目录…",delegate { using (var picker = new Forms.FolderBrowserDialog { Description = "选择包含 game1、game2 等文件夹的存档目录", SelectedPath=saveRoot.Text, ShowNewFolderButton = false }) { if (Helper.Modal(delegate { return picker.ShowDialog(new NativeOwner(Handle)); }) == Forms.DialogResult.OK) Host.Send("directory","path",picker.SelectedPath); } }),UI.Button("刷新存档",delegate { Host.Send("refresh"); }),UI.Button("重新读取已应用连接",delegate { Host.Send("reload_connection"); })));
             Host.Settings.Connection = connection; Host.Settings.Prepend(connection); pages[page] = pane;
         } else pages[page] = pane; }
         public void OpenPage(string page) { if (Host.Frozen) return; if (page == "lookup") Host.Send("show_lookup","preserve_view",true); else if (page == "settings") Host.Send("show_settings"); else if (page == "plans") Host.Send("choose_plan","surface","lookup"); else if (page != "overview" && page != "floor") Host.Send("game_page","page",page); ShowPage(page); }
@@ -439,7 +440,7 @@ namespace Denghuo.Native {
                 foreach(int size in new[]{100,115,130}) { int value=size; var choose=UI.Button(value+"%",delegate {
                     SetScale(value); dialog.Close();
                 },value==textScale); choices.Children.Add(choose); }
-                dialog.Body.Children.Add(choices); dialog.ShowDialog();
+                dialog.Body.Children.Add(choices); Helper.Modal(dialog.ShowDialog);
                 if(more.IsVisible && !Host.Frozen) more.Focus();
             }));
         }
@@ -591,7 +592,15 @@ namespace Denghuo.Native {
                     FloorNodes(parent,children,identity); continue;
                 }
                 string detail=Data.Text(row,"detail",""); if(detail.Length>0) {
-                    if(id=="monsters" || id=="hidden") { bool conditions; floorExpanded.TryGetValue(identity+"/conditions",out conditions); var explanation=UI.Stack(UI.Text(detail,12,UI.Muted)); if(id=="hidden") explanation.Children.Add(UI.Text("只在助手显示；不改变游戏。",12,UI.Muted)); var scope=UI.Section(id=="hidden" ? "读取范围与说明" : "出现范围与条件",explanation,conditions); scope.Expanded+=delegate { floorExpanded[identity+"/conditions"]=true; }; scope.Collapsed+=delegate { floorExpanded[identity+"/conditions"]=false; }; body.Children.Add(scope); floorControls[identity+"/conditions|header"]=scope; }
+                    if(id=="monsters") {
+                        bool conditions;
+                        floorExpanded.TryGetValue(identity+"/conditions",out conditions);
+                        var scope=UI.Section("出现范围与条件",UI.Stack(UI.Text(detail,12,UI.Muted)),conditions);
+                        scope.Expanded+=delegate { floorExpanded[identity+"/conditions"]=true; };
+                        scope.Collapsed+=delegate { floorExpanded[identity+"/conditions"]=false; };
+                        body.Children.Add(scope);
+                        floorControls[identity+"/conditions|header"]=scope;
+                    }
                     else body.Children.Add(UI.Text(detail,12,UI.Muted));
                 }
                 if(identity.StartsWith("/monsters/") && (id.StartsWith("actors.mobs.") || id.StartsWith("levels.") || id.StartsWith("items.quest."))) {

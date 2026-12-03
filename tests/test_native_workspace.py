@@ -1,6 +1,7 @@
 """Workspace transport and filtering; GUI acceptance uses the isolated live helper."""
 import json
 import copy
+import threading
 from queue import Queue
 import unittest
 from unittest.mock import Mock
@@ -110,6 +111,48 @@ class NativeWorkspaceTests(unittest.TestCase):
         value=json.loads(host.outgoing.get().decode('utf-8'))
         self.assertEqual((value['version'],value['request'],value['revision']),(1,1,42))
         self.assertEqual(value['note'],'中文用途')
+
+    def test_frame_limit_counts_utf8_bytes_including_final_lf(self):
+        host = self.host()
+        self.assertTrue(host.command('edit', note=''))
+        budget = MAX_LINE - len(host.outgoing.get_nowait())
+        text = '中🕯' * (budget // 7) + 'x' * (budget % 7)
+        self.assertTrue(host.command('edit', note=text))
+        frame = host.outgoing.get_nowait()
+        self.assertEqual(len(frame), MAX_LINE)
+        self.assertTrue(frame.endswith(b'\n'))
+        self.assertFalse(host.command('edit', note=text+'x'))
+        self.assertTrue(host.outgoing.empty())
+
+    def test_saturated_bridge_preserves_commands_and_reschedules_after_callback_failure(self):
+        host = self.host()
+        host.root, host.dispatch, host.failed = Mock(), Mock(), False
+        host.pending_visibility, host.view_lock = {}, threading.Lock()
+        host.incoming = Queue(maxsize=128)
+        for number in range(128):
+            host.receive({'action': 'visibility', 'surface': 'manager', 'number': number})
+            host.receive({'action': 'edit', 'number': number})
+        critical = [{'action': 'save_named'}, {'action': 'exit_decision'}, {'action': 'close'}]
+        producer = threading.Thread(target=lambda: [host.receive(item) for item in critical])
+        producer.start()
+        try:
+            host.dispatch.side_effect = RuntimeError('fixture callback')
+            with self.assertRaisesRegex(RuntimeError, 'fixture callback'):
+                host.poll()
+            host.root.after.assert_called_once_with(40, host.poll)
+            host.dispatch.side_effect = None
+            host.poll()
+            producer.join(2)
+            self.assertFalse(producer.is_alive())
+            while not host.incoming.empty():
+                host.poll()
+            delivered = [call.args[0] for call in host.dispatch.call_args_list]
+            self.assertEqual([row for row in delivered if row['action'] not in ('edit', 'visibility')], critical)
+            self.assertEqual([row['number'] for row in delivered if row['action']=='edit'], list(range(128)))
+            self.assertEqual([row['number'] for row in delivered if row['action']=='visibility'], [127])
+        finally:
+            host.closed = True
+            producer.join(2)
 
     def test_full_output_queue_returns_visible_error_without_blocking(self):
         host=self.host();host.command('first')

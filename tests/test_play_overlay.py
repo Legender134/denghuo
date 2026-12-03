@@ -90,7 +90,8 @@ class PassiveOwnershipTests(unittest.TestCase):
 @unittest.skipUnless(tk is not None and os.name=='nt','Windows passive display component')
 class PlayOverlayTests(unittest.TestCase):
     def setUp(self):
-        self.temp=SimpleNamespace(name=tempfile.mkdtemp(prefix='lamp-play-component-'))
+        self.temp=tempfile.TemporaryDirectory(prefix='lamp-play-component-')
+        self.addCleanup(self.temp.cleanup)
         self.session=Session(Path(self.temp.name)/'settings.json')
         self.session.update_settings({'save_root':self.temp.name,'always_on_top':False})
         self.session.update_manual({'hp':20,'ht':30})
@@ -109,8 +110,23 @@ class PlayOverlayTests(unittest.TestCase):
         self.manager=self.play=None
         gc.collect()  # Dispose Tk fixture cycles on the thread that created them.
 
+    def test_native_and_fallback_share_one_decision_read_per_tick(self):
+        self.manager.native_ui.host.ready = True
+        with patch.object(self.session, 'decisions', wraps=self.session.decisions) as decisions:
+            self.manager.tick()
+            decisions.assert_called_once()
+            self.assertFalse(self.manager.cards.winfo_children())
+            self.assertIsNone(self.play.status)
+            decisions.reset_mock()
+            self.manager.native_ui.host.ready = False
+            self.manager.tick()
+            decisions.assert_called_once()
+            self.assertTrue(self.manager.cards.winfo_children())
+
     def test_passive_window_styles_are_ours_and_do_not_activate(self):
         before=self.native.foreground()
+        self.assertIsNone(self.play.status)
+        self.play.ensure_cards()
         card=self.play.status
         width,height=card.content('受控显示验收','','',1,290)
         card.show(0,0,width,height)

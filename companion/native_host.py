@@ -132,6 +132,8 @@ class NativeHost:
         self.root, self.dispatch, self.error = root, dispatch, error
         self.session = uuid.uuid4().hex
         self.outgoing, self.incoming = Queue(maxsize=128), Queue(maxsize=128)
+        self.view_lock = threading.Lock()
+        self.pending_visibility = {}
         self.process, self.closed, self.ready, self.failed = None, False, False, False
         self.visibility, self.handles = {}, {}
         self.serial, self.revision = 0, 0
@@ -152,10 +154,17 @@ class NativeHost:
             self.receive({'action': 'bridge_error', 'message': str(exc)})
 
     def receive(self, item):
-        try:
-            self.incoming.put(item, timeout=.5)
-        except Full:
-            logging.error('Native helper input queue full; retaining Python draft')
+        if item.get('action') == 'visibility' and item.get('surface') in ('manager', 'lookup', 'settings', 'plans'):
+            with self.view_lock:
+                self.pending_visibility[item['surface']] = item
+            return
+        # Backpressure the reader. Edits, saves and exit decisions retain FIFO order.
+        while not self.closed:
+            try:
+                self.incoming.put(item, timeout=.2)
+                return
+            except Full:
+                continue
 
     def read(self):
         try:
@@ -216,29 +225,38 @@ class NativeHost:
         self.timer = None
         if self.closed:
             return
-        for _ in range(48):
-            try:
-                item = self.incoming.get_nowait()
-            except Empty:
-                break
-            if item.get('action') == 'bridge_error':
-                if getattr(self, 'failed', False):
+        try:
+            for _ in range(48):
+                try:
+                    item = self.incoming.get_nowait()
+                except Empty:
+                    break
+                if item.get('action') == 'bridge_error':
+                    if getattr(self, 'failed', False):
+                        continue
+                    self.failed = True
+                    self.ready = False
+                    self.error(item['message'])
+                elif getattr(self, 'failed', False):
                     continue
-                self.failed = True
-                self.ready = False
-                self.error(item['message'])
-            elif getattr(self, 'failed', False):
-                continue
-            elif item.get('action') == 'ready':
-                self.ready = True
-                self.environment = {key: item.get(key) for key in ('pid', 'system_dpi', 'framework')}
-                logging.info('Native helper ready: %s', self.environment)
-                self.dispatch(item)
-            else:
-                self.dispatch(item)
-        if getattr(self, 'idle', None):
-            self.idle()
-        self.timer = self.root.after(40, self.poll)
+                elif item.get('action') == 'ready':
+                    self.ready = True
+                    self.environment = {key: item.get(key) for key in ('pid', 'system_dpi', 'framework')}
+                    logging.info('Native helper ready: %s', self.environment)
+                    self.dispatch(item)
+                else:
+                    self.dispatch(item)
+            if getattr(self, 'pending_visibility', None) and not self.failed:
+                with self.view_lock:
+                    latest = self.pending_visibility
+                    self.pending_visibility = {}
+                for item in latest.values():
+                    self.dispatch(item)
+            if getattr(self, 'idle', None):
+                self.idle()
+        finally:
+            if not self.closed and not getattr(self, "closing", False):
+                self.timer = self.root.after(40, self.poll)
 
     def is_foreground(self, surface, native):
         hwnd = self.handles.get(surface)
@@ -247,6 +265,7 @@ class NativeHost:
     def close(self):
         if self.closed:
             return
+        self.closing = True
         self.command('shutdown')
         # Allow the writer to deliver normal shutdown without blocking the GUI.
         def finish():

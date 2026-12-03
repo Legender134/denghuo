@@ -4,13 +4,17 @@ from __future__ import annotations
 import copy
 import json
 import re
-from decimal import Decimal, InvalidOperation
 
 from .native_host import binding_token
-from .values_investment import family
+from .formatting import plan_updated_text
+from .values_investment import CURSE_FAMILIES, family, metric_key
 
 
 BOOL = [('', '未确认'), ('false', '否'), ('true', '是')]
+ALCHEMY_STATE_LABELS = {'cursed': '有诅咒', 'is_upgradable': '可升级', 'base_level': '公开基础等级', 'public_level': '公开显示等级',
+    'level': '已知等级', 'resin_bonus': '树脂加成', 'hero_class': '职业', 'wand_preservation': '法杖保存天赋点数',
+    'tier': '阶数', 'default_quantity': '原始生成堆大小', 'durability': '精确耐久（只接受手填假设）',
+    'cooked': '生熟', 'potion_id': '已经烹煮的药剂身份', 'catalyst_stage': '触媒阶段'}
 FLAGS = [('0', '否'), ('1', '是')]
 CURSE = [('unknown', '未确认'), ('0', '无诅咒'), ('1', '有诅咒')]
 ORIGIN_KEYS = ('kind', 'mode', 'slot', 'snapshot_at', 'fields', 'references', 'mixed_snapshots', 'context_token', 'state_revision')
@@ -37,9 +41,17 @@ def boolean(value):
     return None if not value else value == 'true'
 
 
-def field(key, label, value='', choices=None, section='条件'):
-    return {'key': key, 'label': label, 'raw': str(value) if value is not None else '',
-            'choices': [{'id': str(k), 'text': v} for k, v in choices] if choices is not None else [], 'section': section}
+def option_rows(pairs):
+    return [{'id': str(identity), 'text': text} for identity, text in pairs]
+
+
+def field(key, label, value='', choices=None, section='条件', options_id=None):
+    spec = {'key': key, 'label': label, 'raw': str(value) if value is not None else '', 'section': section}
+    if options_id:
+        spec['options_id'] = options_id
+    else:
+        spec['choices'] = option_rows(choices or ())
+    return spec
 
 
 def inventory_item_text(item):
@@ -83,36 +95,43 @@ def comparison_summary(result, strength_origin='独立假设'):
                                 for key in dimensions) or f"{branch['level']:+d}" for branch in branches]
             branch_labels.append(side.upper()+' 升级可能：'+' / '.join(names))
 
-    def outcomes(choice, label):
-        branches = choice.get('upgrade_branches', [])
-        if not branches: return choice['upgraded'].get(label, '待确认')
-        cells = [branch['metrics'].get(label, '—') for branch in branches]
-        return cells[0] if len(set(cells)) == 1 else ' / '.join(cells)
+    def indexed(cells):
+        return {metric_key(cell): cell for cell in cells}
 
-    rows = result['rows']
-    by_label = {row['label']: row for row in rows}
+    phases = []
+    for choice in choices:
+        branches = [indexed(branch['metric_rows']) for branch in choice.get('upgrade_branches', ())]
+        phases.append((indexed(choice['current_metrics']), branches or [indexed(choice['upgraded_metrics'])]))
+
+    by_key = indexed(result['rows'])
     selected = []
-    def add(label, default=None):
-        if label not in by_label: return
-        values = [choice['current'].get(label, '—') for choice in choices]
-        values += [branch['metrics'].get(label, '—') for choice in choices for branch in choice.get('upgrade_branches', [])]
-        if default is not None and all(value == default for value in values): return
-        selected.append(label)
+    def add(key, default=None):
+        if key not in by_key:
+            return
+        cells = [stage.get(key, {}) for current, upgrades in phases for stage in (current, *upgrades)]
+        if default is not None and all((c.get('value') if isinstance(default, str) else c.get('raw')) == default for c in cells):
+            return
+        selected.append(key)
 
-    add('力量缺口', '0')
+    add('strength_deficit', 0)
     if kind in ('weapon', 'missile'):
-        add('最高基础伤害')
-        add('攻击耗时' if kind == 'weapon' else '目标投掷耗时')
+        add('damage_max')
+        add('attack_delay' if kind == 'weapon' else 'target_throw_delay')
         if kind == 'weapon':
-            add('命中倍率', '1'); add('攻击距离', '1'); add('力量与武器允许偷袭', '是')
+            add('accuracy_multiplier', 1)
+            add('attack_reach', 1)
+            add('sneak_allowed', '是')
         else:
-            add('相邻投掷命中倍率'); add('非相邻投掷命中倍率')
+            add('adjacent_accuracy')
+            add('ranged_accuracy')
             notes.append('投掷按目标位置分别判断；未确认快速投掷就绪。')
     elif kind == 'armor':
-        add('常规减伤'); add('护甲闪避惩罚倍率', '1')
-        add('护甲强化闪避加值', '0'); add('移动速度倍率', '1')
+        add('armor_defense')
+        add('armor_evasion_multiplier', 1)
+        add('armor_evasion_bonus', 0)
+        add('move_speed_multiplier', 1)
     else:
-        selected = [row['label'] for row in rows[:2]]
+        selected = list(by_key)[:2]
     if any(len(choice.get('upgrade_branches', [])) > 1 for choice in choices):
         notes.append('升级分支为可能结果，非保证。')
     result['summary_context'] = ''
@@ -122,17 +141,28 @@ def comparison_summary(result, strength_origin='独立假设'):
         result['summary_context'] = '当前角色力量 '+strength+' · 覆盖独立力量'
     elif kind in ('weapon', 'missile', 'armor'):
         result['summary_context'] = '有效力量 '+str(params['strength'])+' · '+strength_origin
-    result['summary_rows'] = [{**by_label[label], 'values': [value for choice in choices
-        for value in (choice['current'].get(label, '—'), outcomes(choice, label))]} for label in selected]
-    def display(value):
-        if not re.fullmatch(r'[+-]?\d+\.\d+(?:[eE][+-]?\d+)?', value): return value
-        try:
-            short = format(float(value), '.3g')
-            return ('≈' if Decimal(short) != Decimal(value) else '')+short
-        except (ValueError, InvalidOperation):
-            return value
-    for row in result['summary_rows']:
-        row['display_values'] = [' / '.join(display(part) for part in value.split(' / ')) for value in row['values']]
+    def shown(cell, compact, missing):
+        if cell is None:
+            return missing
+        value, raw = cell['value'], cell.get('raw')
+        if compact and type(raw) is float and '.' in value:
+            short = format(raw, '.3g')
+            if short != value:
+                return '≈' + short
+        return value
+
+    result['summary_rows'] = []
+    for key in selected:
+        row = dict(by_key[key])
+        for column, compact in (('values', False), ('display_values', True)):
+            items = []
+            for choice, (current, upgrades) in zip(choices, phases):
+                missing = '—' if choice.get('upgrade_branches') else '待确认'
+                outcomes = [shown(stage.get(key), compact, missing) for stage in upgrades]
+                items.extend([shown(current.get(key), compact, '—'),
+                              outcomes[0] if len(set(outcomes)) == 1 else ' / '.join(outcomes)])
+            row[column] = items
+        result['summary_rows'].append(row)
     if any('≈' in value for row in result['summary_rows'] for value in row['display_values']):
         notes.append('≈ 为摘要近似值，展开查看完整精度。')
     result['summary_branches'] = branch_labels
@@ -171,6 +201,12 @@ class GameWorkspace:
         from .alchemy_flow import family_list, resource_catalog
         self.recipes = family_list(self.session.catalog)
         self.resources = resource_catalog(self.session.catalog)
+        self.resource_states = {row['id']: row.get('state_fields', ()) for row in self.resources['items']}
+        self.resource_page = 0
+        self.resource_page_size = 12
+        self.option_sets = self.alchemy_option_sets()
+        self.options_version = binding_token(self.option_sets)
+        self.sent_options_version = None
         from .character_scene import empty_scene
         self.load_character(empty_scene(), dirty=False)
 
@@ -277,7 +313,6 @@ class GameWorkspace:
 
     def source_status(self, page, snap=None):
         """Describe the task's fixed conditions independently of the live page header."""
-        from .native_workspace import plan_updated_text
         snap = self.session.snapshot() if snap is None else snap
         origin = self.sources.get(page, {})
         if not origin:
@@ -313,7 +348,6 @@ class GameWorkspace:
 
     @staticmethod
     def captured_field_label(captured, label):
-        from .native_workspace import plan_updated_text
         if captured.get('mode') == 'save':
             stamp = captured.get('snapshot_at')
             return label+' · 槽位 '+str(captured.get('slot') or '?')+' · '+(plan_updated_text(stamp)+' 保存' if type(stamp) in (int,float) else '保存时间未记录')
@@ -352,7 +386,7 @@ class GameWorkspace:
                            field('augment_'+side, '强化', raw.get('augment_'+side, 'NONE'),
                                  [('unknown', '未确认'), ('NONE', '无强化'), ('EVASION', '闪避'), ('DEFENSE', '防御')] if kind == 'armor' else [('unknown', '未确认'), ('NONE', '无强化'), ('SPEED', '速度'), ('DAMAGE', '伤害')], group),
                            field('hardened_'+side, '已硬化', raw.get('hardened_'+side, '0'), [('unknown', '未确认'), *FLAGS], group)]
-            if kind:
+            if kind in CURSE_FAMILIES:
                 result.append(field('curse_'+side, '诅咒条件', raw.get('curse_'+side, 'unknown'), CURSE, group))
             if kind in ('weapon', 'missile', 'armor', 'wand'):
                 result.append(field('infusion_'+side, '注魔假设', raw.get('infusion_'+side, '0'), [('unknown', '未确认'), ('0', '无注魔'), ('1', '有注魔')], group))
@@ -455,65 +489,90 @@ class GameWorkspace:
         self.emit('alchemy')
         self.host.command('show', surface='alchemy')
 
+    def alchemy_option_sets(self):
+        sets = {
+            'items': option_rows([('', '请选择明确物品身份'), *((row['id'], row['name']) for row in self.resources['items'])]),
+            'recipes': option_rows(self.recipe_choices()),
+            'boolean': option_rows(BOOL),
+            'state.cooked': option_rows([('', '未确认'), ('raw', '未煮'), ('cooked', '已煮'), ('unknown', '生熟未确认')]),
+            'state.hero_class': option_rows([('', '未确认'), ('WARRIOR', '战士'), ('MAGE', '法师'), ('ROGUE', '盗贼'),
+                                            ('HUNTRESS', '女猎'), ('DUELIST', '决斗家'), ('CLERIC', '牧师')]),
+            'state.catalyst_stage': option_rows([('', '未确认'), ('unrolled', '未生成选项'), ('awaiting_choice', '已付费待选择')]),
+            'state.rolled_choices': option_rows([('', '未确认'), *((k, self.names.get(k, k)) for k in self.resources['trinkets']),
+                                                 ('items.trinkets.trinketcatalyst$randomtrinket', '随机身份（未确定）')]),
+            'state.potion_id': option_rows([('', '未确认'), *((k, self.names.get(k, k)) for k in self.resources['potions'] if '.exotic.' not in k)]),
+            'choice.selection': option_rows([('', '请选择明确条件'), *((str(i), f'已显示的第 {i+1} 项') for i in range(4))]),
+            'choice.level': option_rows([('', '请选择明确条件'), *((str(i), f'+{i}') for i in range(1, 4))]),
+        }
+        for recipe in self.recipes:
+            for spec in recipe.get('choices', []):
+                if spec['type'] in ('item', 'three-items'):
+                    sets['choice.'+spec['group']] = option_rows([('', '请选择明确条件'), *((k, self.names.get(k, k)) for k in spec['allowed'])])
+        return sets
+
+    def inventory_option_sets(self, fields):
+        # A target or production path may select instances from any inventory page.
+        raw = self.raw['alchemy']
+        result = {}
+        for identity in {spec.get('options_id', '') for spec in fields}:
+            if not identity.startswith('instances.'):
+                continue
+            allowed = self.resources[identity.split('.', 1)[1]]
+            choices = option_rows([('', '请选择明确条件'), *((f'r{i}', self.names.get(raw[f'r{i}.id'], '未选身份')+f' · 库存 {i+1}')
+                                  for i in range(row_count(raw, 'resources')) if raw.get(f'r{i}.id') in allowed)])
+            result[identity] = {'choices': choices, 'version': binding_token(choices)}
+        return result
+
     def choice_fields(self, raw, prefix, recipe, group):
         result = []
         for spec in (self.recipe(recipe) or {}).get('choices', []):
-            key = spec['key']; kind = spec['type']
-            options = [(identity, self.names.get(identity, identity)) for identity in spec['allowed']]
+            key, kind = spec['key'], spec['type']
             if kind in ('instance', 'instance-list'):
-                options = [(f'r{i}', self.names.get(raw.get(f'r{i}.id'), '未选身份')+f' · 库存 {i+1}')
-                           for i in range(row_count(raw, 'resources'))
-                           if raw.get(f'r{i}.id') in self.resources.get(spec['group'], [])]
-            elif kind == 'selection':
-                options = [(str(i), '已显示的第 '+str(i+1)+' 项') for i in range(4)]
-            elif kind == 'level':
-                options = [(str(i), '+'+str(i)) for i in range(1, 4)]
+                options_id = 'instances.'+spec['group']
+            else:
+                options_id = 'choice.'+(spec.get('group') or kind)
             parts = 3 if kind == 'three-items' else 1
             for i in range(parts):
                 name = prefix+'.'+key+('.'+str(i) if parts == 3 else '')
                 label = {'source_key': '原始实例', 'source_keys': '选择原始实例（可多选）',
                          'selection': '已显示的触媒选项', 'target_level': '目标等级'}.get(key, '配方材料选择')
-                result.append({**field(name, label+(f' {i+1}' if parts == 3 else ''), raw.get(name, ''), [('', '请选择明确条件'), *options], group), 'multiple': kind == 'instance-list'})
+                result.append({**field(name, label+(f' {i+1}' if parts == 3 else ''), raw.get(name, ''), section=group, options_id=options_id), 'multiple': kind == 'instance-list'})
         return result
+
+    def resource_range(self):
+        count = row_count(self.raw['alchemy'], 'resources')
+        self.resource_page = max(0, min(self.resource_page, (count - 1) // self.resource_page_size))
+        start = self.resource_page * self.resource_page_size
+        return range(start, min(start + self.resource_page_size, count))
 
     def alchemy_fields(self):
         raw = self.raw['alchemy']; result = []
         for i in range(row_count(raw, 'targets')):
             prefix = f't{i}'; group = '产出目标 '+str(i+1)+' · 按顺序共用库存'
-            result += [field(prefix+'.recipe', '配方', raw.get(prefix+'.recipe', ''), self.recipe_choices(), group),
+            result += [field(prefix+'.recipe', '配方', raw.get(prefix+'.recipe', ''), section=group, options_id='recipes'),
                        field(prefix+'.quantity', '本次制作并保留的产出件数', raw.get(prefix+'.quantity', '1'), section=group)]
             result += self.choice_fields(raw, prefix, raw.get(prefix+'.recipe'), group)
         result += [field('energy', '本次可用总能量（未知请明确填写）', raw.get('energy', ''), section='共享预算'),
                    field('energy_reserve', '最低保留能量', raw.get('energy_reserve', '0'), section='共享预算')]
-        catalog = {row['id']: row for row in self.resources['items']}
-        options = [('', '请选择明确物品身份'), *[(k, v['name']) for k, v in catalog.items()]]
-        enums = {'cursed': BOOL, 'is_upgradable': BOOL, 'cooked': [('', '未确认'), ('raw', '未煮'), ('cooked', '已煮'), ('unknown', '生熟未确认')],
-                 'hero_class': [('', '未确认'), *[(v, k) for k, v in [('战士', 'WARRIOR'), ('法师', 'MAGE'), ('盗贼', 'ROGUE'), ('女猎', 'HUNTRESS'), ('决斗家', 'DUELIST'), ('牧师', 'CLERIC')]]] ,
-                 'catalyst_stage': [('', '未确认'), ('unrolled', '未生成选项'), ('awaiting_choice', '已付费待选择')]}
-        labels = {'cursed': '有诅咒', 'is_upgradable': '可升级', 'base_level': '公开基础等级', 'public_level': '公开显示等级',
-                  'level': '已知等级', 'resin_bonus': '树脂加成', 'hero_class': '职业', 'wand_preservation': '法杖保存天赋点数',
-                  'tier': '阶数', 'default_quantity': '原始生成堆大小', 'durability': '精确耐久（只接受手填假设）',
-                  'cooked': '生熟', 'potion_id': '已经烹煮的药剂身份', 'catalyst_stage': '触媒阶段'}
-        for i in range(row_count(raw, 'resources')):
+        for i in self.resource_range():
             prefix = f'r{i}'; group = '独立库存 '+str(i+1)+' · '+('已知快照' if raw.get(prefix+'.origin') == 'known' else '明确手填假设')
-            result += [field(prefix+'.id', '物品 / 原始堆身份', raw.get(prefix+'.id', ''), options, group),
+            result += [field(prefix+'.id', '物品 / 原始堆身份', raw.get(prefix+'.id', ''), section=group, options_id='items'),
                        field(prefix+'.quantity', '现有数量', raw.get(prefix+'.quantity', ''), section=group),
                        field(prefix+'.reserve', '最低保留数量', raw.get(prefix+'.reserve', '0'), section=group)]
-            for key in catalog.get(raw.get(prefix+'.id'), {}).get('state_fields', []):
+            for key in self.resource_states.get(raw.get(prefix+'.id'), ()):
                 if key == 'rolled_choices':
                     for n in range(4):
                         name = prefix+'.state.rolled_choices.'+str(n)
-                        result.append(field(name, '触媒已经显示的选项 '+str(n+1), raw.get(name, ''), [('', '未确认'), *[(k, self.names.get(k, k)) for k in self.resources['trinkets']], ('items.trinkets.trinketcatalyst$randomtrinket', '随机身份（未确定）')], group))
+                        result.append(field(name, '触媒已经显示的选项 '+str(n+1), raw.get(name, ''), section=group, options_id='state.rolled_choices'))
                 else:
-                    choices = enums.get(key)
-                    if key == 'potion_id':
-                        choices = [('', '未确认'), *[(k, self.names.get(k, k)) for k in self.resources['potions'] if '.exotic.' not in k]]
+                    options_id = 'boolean' if key in ('cursed', 'is_upgradable') else 'state.'+key
                     name = prefix+'.state.'+key
-                    result.append(field(name, labels.get(key, key)+'（空白表示未确认）', raw.get(name, ''), choices, group))
+                    result.append(field(name, ALCHEMY_STATE_LABELS.get(key, key)+'（空白表示未确认）', raw.get(name, ''),
+                                        section=group, options_id=options_id if options_id in self.option_sets else None))
         for i in range(row_count(raw, 'paths')):
             prefix = f'c{i}'; group = '明确指定前置生产路径 '+str(i+1)
-            result += [field(prefix+'.id', '需要制作的材料', raw.get(prefix+'.id', ''), options, group),
-                       field(prefix+'.recipe', '前置配方', raw.get(prefix+'.recipe', ''), self.recipe_choices(), group)]
+            result += [field(prefix+'.id', '需要制作的材料', raw.get(prefix+'.id', ''), section=group, options_id='items'),
+                       field(prefix+'.recipe', '前置配方', raw.get(prefix+'.recipe', ''), section=group, options_id='recipes')]
             result += self.choice_fields(raw, prefix, raw.get(prefix+'.recipe'), group)
         return result
 
@@ -533,19 +592,30 @@ class GameWorkspace:
         return result
 
     def alchemy_args(self):
-        raw = self.raw['alchemy']; resources = []; specs = self.alchemy_fields()
-        labels = {spec['key']: spec['label'] for spec in specs}
+        raw = self.raw['alchemy']
+        resources = []
         for i in range(row_count(raw, 'resources')):
-            prefix = f'r{i}'; state = {}
-            for key in raw:
-                if key not in labels or not key.startswith(prefix+'.state.') or not raw.get(key, ''): continue
-                name = key[len(prefix+'.state.'):]; value = raw[key]
-                if name.startswith('rolled_choices.'):
-                    state.setdefault('rolled_choices', [None]*4)[int(name[-1])] = value
-                elif name in ('cursed', 'is_upgradable'): state[name] = boolean(value)
-                elif name in ('cooked', 'potion_id', 'hero_class', 'catalyst_stage'): state[name] = value
-                elif name == 'durability': state[name] = float(value)
-                else: state[name] = integer(value, labels.get(key, '库存状态'))
+            prefix = f'r{i}'
+            state = {}
+            # Calculation uses the complete inventory and only the selected item's applicable state.
+            for name in self.resource_states.get(raw.get(prefix+'.id'), ()):
+                key = prefix+'.state.'+name
+                if name == 'rolled_choices':
+                    choices = [raw.get(f'{key}.{index}') or None for index in range(4)]
+                    if any(choices):
+                        state[name] = choices
+                    continue
+                value = raw.get(key, '')
+                if value == '':
+                    continue
+                if name in ('cursed', 'is_upgradable'):
+                    state[name] = boolean(value)
+                elif name in ('cooked', 'potion_id', 'hero_class', 'catalyst_stage'):
+                    state[name] = value
+                elif name == 'durability':
+                    state[name] = float(value)
+                else:
+                    state[name] = integer(value, ALCHEMY_STATE_LABELS.get(name, name))
             resources.append({'key': raw.get(prefix+'.key', prefix), 'id': raw.get(prefix+'.id', ''), 'quantity': integer(raw.get(prefix+'.quantity', ''), '库存数量'),
                 'reserve': integer(raw.get(prefix+'.reserve', '0'), '最低保留数量'), 'origin': raw.get(prefix+'.origin', 'manual'), 'state': state})
         targets = [{'key': raw.get(f't{i}.key', f't{i}'), 'recipe': raw.get(f't{i}.recipe', ''), 'quantity': integer(raw.get(f't{i}.quantity', ''), '目标产出'),
@@ -975,7 +1045,6 @@ class GameWorkspace:
                 text = f"第 {floor['depth']} 层"+(f" · 支线 {floor['branch']}" if floor['branch'] else '')
                 text += ' · 已主动揭示' if self.map_result else ' · 已探索地形'
                 stamp = (self.map_result or {}).get('source', {}).get('floor_modified') if self.map_result else task_snap.get('modified')
-                from .native_workspace import plan_updated_text
                 saved = plan_updated_text(stamp) if isinstance(stamp, (int, float)) and stamp > 0 else '时间未知'
                 text += '\n槽位 '+str(task_snap.get('active_slot') or '—')+' · '+saved+(' · 旧快照' if task_snap.get('stale') else '')+' · 非实时视野'
                 item_detail = self.map_items_detail() if self.map_result else None
@@ -1060,11 +1129,27 @@ class GameWorkspace:
         if comparison: comparison_summary(comparison, origins.get('strength', '独立假设'))
         for choice in comparison.get('choices', []):
             choice['artwork'] = native_artwork(choice.get('id'))
-        self.host.command('game_state', page=page, fields=specs, rows=rendered_rows,
+        raw = self.raw.get(page, {})
+        if page == 'alchemy':
+            if self.sent_options_version != self.options_version:
+                if not self.host.command('game_options', version_id=self.options_version, option_sets=self.option_sets):
+                    return False
+                self.sent_options_version = self.options_version
+            visible = {spec['key'] for spec in specs} | {'targets', 'resources', 'paths', 'energy_origin'}
+            known = sum(raw.get(f'r{i}.origin') == 'known' for i in range(row_count(raw, 'resources')))
+            raw = {key: value for key, value in raw.items() if key in visible}
+            stock = self.resource_range()
+            if stock.start:
+                presented_actions.append({'id': 'resources_previous', 'text': '上一页库存', 'disabled': False})
+            if stock.stop < row_count(raw, 'resources'):
+                presented_actions.append({'id': 'resources_next', 'text': '下一页库存', 'disabled': False})
+        sent = self.host.command('game_state', page=page, fields=specs, rows=rendered_rows,
+            **({'options_version': self.options_version, 'inventory_options': self.inventory_option_sets(specs), 'known_resources': known,
+                'resource_page': self.resource_page + 1} if page == 'alchemy' else {}),
             artwork=native_item_artwork(selected_item) if selected_item else {},
             selected=self.selected.get(page, ''), text=text, actions=presented_actions,
             task_source=task_source,
-            raw=copy.deepcopy(self.raw.get(page, {})), revision=self.revision,
+            raw=copy.deepcopy(raw), revision=self.revision,
             draft_revision=self.client_revisions.get(page, 0), dirty=page in self.dirty,
             calculated=page in self.calculated, focus_result=self.focus_result == page,
             notice=self.notices.get(page, '') if page not in self.dirty else '',
@@ -1076,9 +1161,25 @@ class GameWorkspace:
             backup_summary=copy.deepcopy((self.backup_preview or {}).get('summary', {})) if page == 'backups' else {},
             comparison=comparison,
             planning=copy.deepcopy(self.structured_results.get(page, {}).get('planning', {})) if page == 'equipment' and page in self.calculated else {})
+        if sent is False:
+            return False
         if page == 'map': self.map_publication_pending = False
         self.focus_result = None
         self.native.report_drafts()
+        return True
+
+    def edit_visible(self, page, values):
+        if page == 'alchemy':
+            original = self.raw[page]
+            patch = self.checked_raw(values)
+            counts = {p: row_count(original, name) for p, name in
+                      (('t', 'targets'), ('r', 'resources'), ('c', 'paths'))}
+            for key in tuple(patch):
+                row = re.match(r'([trc])(\d+)\.', key)
+                if key in ('targets', 'resources', 'paths') or row and int(row[2]) >= counts[row[1]]:
+                    del patch[key]
+            values = {**original, **patch}
+        self.edit(page, values)
 
     def handle(self, item):
         page = item.get('page', self.page)
@@ -1090,7 +1191,7 @@ class GameWorkspace:
             revision = item['draft_revision']
             if type(revision) is not int or revision < self.client_revisions.get(page, 0): return
             self.client_revisions[page] = revision
-        if 'values' in item: self.edit(page, item['values'])
+        if 'values' in item: self.edit_visible(page, item['values'])
         if item.get('action') == 'game_edit':
             if item.get('structure'): self.emit(page)
             return
@@ -1153,6 +1254,8 @@ class GameWorkspace:
                 provenance += ' · 含手填假设'
             self.sources[page] = self.equipment_source(captured, {'character_scene': provenance}, '固定带入角色条件；停用共享条件后才使用独立力量。')
             self.dirty.add(page); self.results.pop(page, None); self.calculated.pop(page, None)
+        elif page == 'alchemy' and action in ('resources_previous', 'resources_next'):
+            self.resource_page += 1 if action == 'resources_next' else -1
         elif action == 'convert_legacy': self.convert_legacy()
         elif action == 'name_plan':
             if page not in self.calculated: raise ValueError('先计算有效条件，再命名保存')
@@ -1193,6 +1296,8 @@ class GameWorkspace:
             else:
                 for key in list(raw):
                     if key.startswith(f'{prefix}{count-1}.'): del raw[key]
+            if kind == 'resource':
+                self.resource_page = (count if adding else max(0, count - 2)) // self.resource_page_size
             raw[count_key] = str(count+(1 if adding else -1)); self.dirty.add('alchemy'); self.results.pop('alchemy', None); self.calculated.pop('alchemy', None)
         elif action == 'undo':
             if self.undo.get(page):
@@ -1266,14 +1371,12 @@ class GameWorkspace:
 
     @staticmethod
     def backup_saved_label(row):
-        from .native_workspace import plan_updated_text
         saved = row.get('saved')
         return plan_updated_text(saved)+' 保存' if type(saved) in (int, float) else '保存时间未记录'
 
     @staticmethod
     def backup_row_summary(action, row):
         from .engine import CLASSES
-        from .native_workspace import plan_updated_text
         summary = row if action == 'restore' else row.get('before') or {}
         label = row.get('label') or ('未命名备份' if action == 'restore' else '回档前进度')
         saved = summary.get('saved')
@@ -1382,7 +1485,8 @@ class GameWorkspace:
     def open_plan(self, opened, confirmed=False):
         plan = opened['plan']; page = plan['kind']
         if page in self.dirty and not confirmed:
-            self.confirmation = (page, copy.deepcopy(opened), self.display_raw(page), copy.deepcopy(self.sources.get(page, {})))
+            raw = copy.deepcopy(self.raw[page]) if page == 'alchemy' else self.display_raw(page)
+            self.confirmation = (page, copy.deepcopy(opened), raw, copy.deepcopy(self.sources.get(page, {})))
             self.host.command('confirm', surface='game', page=page, title='打开方案',
                 text='当前'+{'equipment': '装备', 'alchemy': '炼金', 'character': '角色'}[page]+'有未保存草稿。可保存全部原始输入副本后继续、返回编辑，或明确放弃；半输入也能保留。', purpose='game_replace')
             return False
@@ -1416,7 +1520,8 @@ class GameWorkspace:
         if not captured or decision not in ('saved', 'discard'):
             return
         page, opened, raw, source = captured
-        if self.display_raw(page) != raw or self.sources.get(page, {}) != source:
+        current = self.raw[page] if page == 'alchemy' else self.display_raw(page)
+        if current != raw or self.sources.get(page, {}) != source:
             raise ValueError('确认期间草稿已变化；原输入仍保留，请重新打开方案')
         if decision == 'saved':
             self.session.save_exit_draft('native', 'game-workspace', '切换方案前的原始草稿',
@@ -1553,14 +1658,14 @@ class GameWorkspace:
         self.undo[page] = (copy.deepcopy(self.raw[page]), copy.deepcopy(self.sources.get(page, {})))
         if page == 'alchemy':
             from .alchemy import resources_from_snapshot
-            stock = resources_from_snapshot(self.session)
+            stock = resources_from_snapshot(snapshot=snap, catalog=self.session.catalog)
             if not stock['compatible']: raise ValueError(stock['message'])
             raw = self.raw[page]; count = len(stock['instances'])
             old = {raw.get(f'r{i}.snapshot_key'): (raw.get(f'r{i}.id'), raw.get(f'r{i}.reserve', '0')) for i in range(row_count(raw, 'resources'))}
             had_reserve = any(v[1] not in ('', '0') for v in old.values())
             for key in list(raw):
                 if re.match(r'r\d+\.', key): del raw[key]
-            raw.update(resources=str(count), energy='' if stock['energy'] is None else str(stock['energy']), energy_origin='known', reference_version=str(stock['reference_version']))
+            raw.update(resources=str(count), energy='' if stock['energy'] is None else str(stock['energy']), energy_origin='manual' if stock['energy'] is None else 'known', reference_version=str(stock['reference_version']))
             for i, row in enumerate(stock['instances']):
                 for key in ('id', 'quantity', 'reserve', 'origin'): raw[f'r{i}.'+key] = str(row[key])
                 raw[f'r{i}.snapshot_key'] = row['key']
@@ -1582,6 +1687,8 @@ class GameWorkspace:
         imported_fields = ('strength',) if page == 'equipment' else ('resources', 'energy') if page == 'alchemy' else tuple(self.character_args())
         captured = self.captured_source(snap)
         fields = {key: self.captured_field_label(captured, '快照' if snap['settings']['mode'] == 'save' else '手填局势') for key in imported_fields}
+        if page == 'alchemy' and stock['energy'] is None:
+            fields['energy'] = '未确认'
         label = source(snap)['label']+' · 固定带入，后续快照变化不会自动覆盖。'+('仅带入力量；装备其他条件仍需逐项核对。' if page == 'equipment' else '未知身份与未确认状态未猜测。')
         self.sources[page] = (self.equipment_source(captured, fields, label) if page == 'equipment' else
                               {**captured, 'fields': fields, 'label': label})

@@ -25,7 +25,20 @@ namespace Denghuo.Native {
         public Dictionary<string,object> Raw() { var raw=new Dictionary<string,object>(values); foreach(var pair in controls) { var text=pair.Value as TextBox; var combo=pair.Value as ComboBox; var multi=pair.Value as StackPanel; if(text!=null) raw[pair.Key]=text.Text; else if(combo!=null) { var choice=combo.SelectedItem as Choice; raw[pair.Key]=choice==null ? "" : choice.Id; } else if(multi!=null) { var selected=new List<string>(); foreach(CheckBox check in multi.Children) if(check.IsChecked==true) selected.Add((string)check.Tag); raw[pair.Key]=String.Join("|",selected.ToArray()); } } return raw; }
         void Edited(string key,bool structural) { if(rendering) return; values=Raw(); if(Changed!=null) Changed(key,structural); }
         public void Render(object[] fields,Dictionary<string,object> raw,bool numeric=false) {
-            rendering=true; try { values=new Dictionary<string,object>(raw); var shape=new List<string>(); var serializer=new JavaScriptSerializer(); foreach(object item in fields) { var spec=(Dictionary<string,object>)item; shape.Add(Data.Text(spec,"key","")+Data.Text(spec,"label","")+Data.Text(spec,"section","")+serializer.Serialize(Data.Array(spec,"choices"))); string key=Data.Text(spec,"key",""); if(!values.ContainsKey(key)) values[key]=Data.Text(spec,"raw",""); }
+            rendering=true;
+            try {
+                values=new Dictionary<string,object>(raw);
+                var shape=new List<string>();
+                var serializer=new JavaScriptSerializer();
+                foreach(object item in fields) {
+                    var spec=(Dictionary<string,object>)item;
+                    string key=Data.Text(spec,"key","");
+                    string choices=spec.ContainsKey("options_id")
+                        ? Data.Text(spec,"options_id","")+Data.Text(spec,"options_version","")
+                        : serializer.Serialize(Data.Array(spec,"choices"));
+                    shape.Add(key+Data.Text(spec,"label","")+Data.Text(spec,"section","")+choices);
+                    if(!values.ContainsKey(key)) values[key]=Data.Text(spec,"raw","");
+                }
                 string next=String.Join("\n",shape.ToArray()); string focused=null; int caret=0; foreach(var pair in controls) if(pair.Value.IsKeyboardFocusWithin) { focused=pair.Key; var edit=pair.Value as TextBox; if(edit!=null) caret=edit.CaretIndex; }
                 bool rebuild=next!=signature;
                 if(rebuild) { Children.Clear(); controls.Clear(); hints.Clear(); string previous=""; StackPanel group=this; foreach(object item in fields) { var spec=(Dictionary<string,object>)item; string key=Data.Text(spec,"key",""), label=Data.Text(spec,"label",key), section=Data.Text(spec,"section",""); if(section!=previous) { previous=section; group=new StackPanel(); bool open; if(!expanded.TryGetValue(section,out open)) open=section=="选择比较对象" || section=="共同条件" || section=="共享预算" || section.StartsWith("产出目标 1 ") || fields.Length<12; var expander=UI.Section(section,group,open); string identity=section; expander.Expanded+=delegate { expanded[identity]=true; }; expander.Collapsed+=delegate { expanded[identity]=false; }; if(section.Length>0) Children.Add(expander); else { expander.Content=null; Children.Add(group); } }
@@ -260,6 +273,7 @@ namespace Denghuo.Native {
         readonly Dictionary<string,ComboBox> quickChoices=new Dictionary<string,ComboBox>();
         readonly Dictionary<string,Button> targetControls=new Dictionary<string,Button>();
         object[] currentSpecs=new object[0];
+        int knownResources, resourcePage;
         string quickSignature="", pendingEditorSection="";
         readonly TextBlock mapLegend=UI.Text("亮点：角色 · 金框：隐藏门 · 红框：陷阱\n缺少图像时，金框：物品 · 蓝圈：生物",12,UI.Muted);
         readonly TextBlock mapCoordinates=UI.Text("",12,UI.Muted);
@@ -288,6 +302,8 @@ namespace Denghuo.Native {
         long revision;
         string articleText="", rowSignature="", actionSignature="";
         Dictionary<string,object> values=new Dictionary<string,object>();
+        readonly Dictionary<string,object> alchemyChanges=new Dictionary<string,object>();
+        bool pendingEdit, pendingStructure;
         public bool Dirty;
         public TaskPane(Helper owner,string name) {
             host=owner; page=name; map.CanInteract=delegate { return !host.Frozen; }; Focusable=true; RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto }); RowDefinitions.Add(new RowDefinition()); RowDefinitions.Add(new RowDefinition { Height=GridLength.Auto });
@@ -299,9 +315,20 @@ namespace Denghuo.Native {
             if(page=="backups") output.Children.Insert(0,backupSummary);
             fields.Changed=DraftChanged;
         }
-        public void SetPlanMetadata(string name,string note) { fields.SetMetadata(name,note); values=fields.Raw(); Dirty=true; ++revision; Flush(); }
-        public Dictionary<string,object> Raw() { return fields.Raw(); }
-        public void Flush() { host.Send("game_edit","page",page,"values",Raw(),"draft_revision",revision); }
+        public void SetPlanMetadata(string name,string note) {
+            fields.SetMetadata(name,note); values=fields.Raw();
+            if(page=="alchemy") { alchemyChanges["name"]=name; alchemyChanges["note"]=note; }
+            Dirty=true; ++revision; Flush();
+        }
+        public Dictionary<string,object> Raw() {
+            // Only locally edited keys from this page may patch the full Python inventory.
+            return page=="alchemy" ? new Dictionary<string,object>(alchemyChanges) : fields.Raw();
+        }
+        public void Flush() {
+            pendingEdit=!host.Send("game_edit","page",page,"values",Raw(),"draft_revision",revision,"structure",pendingStructure);
+            if(!pendingEdit) pendingStructure=false;
+        }
+        public void RetryEdit() { if(pendingEdit) Flush(); }
         string ModeLabel() { return editing ? calculated ? "查看结果" : "返回任务" : page=="equipment" ? "条件与预算" : page=="alchemy" ? "编辑计划条件" : "调整条件"; }
         void SetEditing(bool value) { positions[editing ? "edit" : "result"]=scroll.VerticalOffset; editing=value; mode.Content=ModeLabel(); UI.Name(mode,Convert.ToString(mode.Content)); scroll.Content=editing ? (object)fields : output; host.Manager.FitContent(); double position; scroll.ScrollToVerticalOffset(positions.TryGetValue(editing ? "edit" : "result",out position) ? position : 0); UI.Fade(scroll); }
         void OpenEditor(string section) {
@@ -313,7 +340,9 @@ namespace Denghuo.Native {
             bool metadata=key=="name" || key=="note";
             notice.Text=metadata ? "备注或名称已修改，尚未保存" : "条件已修改，待重新计算"; notice.Visibility=Visibility.Visible;
             if(!metadata) { calculated=false; foreach(string command in new[]{"save","update"}) if(actionControls.ContainsKey(command)) { actionControls[command].IsEnabled=false; actionControls[command].ToolTip="先重新计算有效结果"; } mode.Content=ModeLabel(); UI.Name(mode,Convert.ToString(mode.Content)); articleText="条件已修改，请重新计算。原始输入已保留。"; UI.Article(article,articleText); comparison.Children.Clear(); RenderResultDetails(new object[0]); if(details!=null) details.IsExpanded=true; }
-            host.Send("game_edit","page",page,"values",values,"draft_revision",revision,"structure",structural);
+            if(page=="alchemy") alchemyChanges[key]=values[key];
+            pendingStructure=pendingStructure || structural;
+            Flush();
         }
         string ChoiceLabel(string key,string fallback) {
             string value=Data.Text(values,key,""); foreach(object raw in currentSpecs) { var spec=(Dictionary<string,object>)raw; if(Data.Text(spec,"key","")!=key) continue; foreach(object option in Data.Array(spec,"choices")) { var choice=(Dictionary<string,object>)option; if(Data.Text(choice,"id","")==value) return Data.Text(choice,"text",fallback); } }
@@ -340,10 +369,10 @@ namespace Denghuo.Native {
                     button.Content=UI.Text(label,14); UI.Name(button,(calculated ? "" : "编辑")+label.TrimEnd(' ','›')); button.Background=Brushes.Transparent; button.HorizontalContentAlignment=HorizontalAlignment.Left; button.Padding=new Thickness(0,5,6,5); taskContext.Children.Add(button); nextControls[identity]=button;
                 }
                 if(targets==0) taskContext.Children.Add(UI.Text("尚无目标 · 点击增加目标",14,UI.Gold));
-                int resources; if(!Int32.TryParse(Data.Text(values,"resources","0"),out resources)) resources=0; int known=0; for(int i=0;i<resources && i<256;i++) if(Data.Text(values,"r"+i+".origin","")=="known") known++;
+                int resources; if(!Int32.TryParse(Data.Text(values,"resources","0"),out resources)) resources=0; int known=knownResources;
                 string stock=resources==0 && Data.Text(values,"energy_origin","")!="known" ? "未带入库存" : known==resources ? "已知库存 "+known+" 项" : "已知库存 "+known+" 项 · 手填 "+(resources-known)+" 项";
                 string energy=Data.Text(values,"energy",""); string budget=energy.Trim().Length==0 ? "能量未确认" : (Data.Text(values,"energy_origin","")=="known" ? "已知能量 " : "手填能量 ")+energy;
-                taskContext.Children.Add(UI.Text(stock+" · "+budget,13,UI.Muted)); taskContext.Margin=new Thickness(0,0,0,10);
+                taskContext.Children.Add(UI.Text(stock+" · "+budget+(resources>0 ? " · 库存第 "+resourcePage+" 页" : ""),13,UI.Muted)); taskContext.Margin=new Thickness(0,0,0,10);
                 targetControls.Clear(); var retained=new Dictionary<string,Control>(); foreach(var item in nextControls) { targetControls[item.Key]=item.Value; retained[item.Key]=item.Value; } host.Manager.RebindTaskFocus(page,previous,retained,this,priorFocus);
             }
         }
@@ -447,11 +476,18 @@ namespace Denghuo.Native {
             foreach(object note in Data.Array(data,"summary_notes")) comparison.Children.Add(UI.Text(Convert.ToString(note),12,UI.Gold));
         }
         public void Render(Dictionary<string,object> d) {
-            if(Data.Number(d,"draft_revision")<revision) return; rendering=true; try { revision=Data.Number(d,"draft_revision"); Dirty=Data.Flag(d,"dirty"); calculated=Data.Flag(d,"calculated"); values=new Dictionary<string,object>(Data.Object(d,"raw"));
+            long acknowledged=Data.Number(d,"draft_revision");
+            if(acknowledged<revision) return;
+            alchemyChanges.Clear();
+            rendering=true;
+            try {
+                revision=acknowledged; Dirty=Data.Flag(d,"dirty"); calculated=Data.Flag(d,"calculated");
+                values=new Dictionary<string,object>(Data.Object(d,"raw"));
                 var taskSource=Data.Object(d,"task_source"); origin.Text=Data.Text(taskSource,"brief","");
                 origin.Foreground=Data.Flag(taskSource,"stale") ? UI.Gold : UI.Muted;
                 origin.ToolTip=Data.Text(taskSource,"detail",""); origin.Visibility=origin.Text.Length>0 ? Visibility.Visible : Visibility.Collapsed;
                 UI.Name(origin,"任务条件来源 · "+origin.Text); object[] specs=Data.Array(d,"fields"); bool first=fields.Children.Count==0; currentSpecs=specs; fields.Render(specs,values); mode.Visibility=specs.Length>0 ? Visibility.Visible : Visibility.Collapsed; if(first && specs.Length>0 && page!="equipment" && page!="alchemy") SetEditing(true); mode.Content=ModeLabel(); UI.Name(mode,Convert.ToString(mode.Content));
+                knownResources=(int)Data.Number(d,"known_resources"); resourcePage=(int)Data.Number(d,"resource_page");
                 RenderTaskContext(); taskContext.Visibility=specs.Length>0 ? Visibility.Visible : Visibility.Collapsed;
                 if(page=="equipment") { int desired=calculated ? 0 : 1; if(output.Children.IndexOf(comparison)!=desired) { output.Children.Remove(comparison); output.Children.Insert(desired,comparison); } }
                 string text=Data.Text(d,"text",""); if(page=="alchemy" && !calculated && text=="填写条件后计算。") text=""; if(text!=articleText) { articleText=text; UI.IllustratedArticle(article,text,Data.Object(d,"artwork")); if(page=="equipment") RenderComparison(Data.Object(d,"comparison")); }
@@ -480,11 +516,11 @@ namespace Denghuo.Native {
                 if(page=="alchemy") { orderedActions.Clear(); foreach(string id in new[]{"calculate","import","add_target","undo","save","update"}) foreach(object item in Data.Array(d,"actions")) if(Data.Text((Dictionary<string,object>)item,"id","")==id) orderedActions.Add(item); foreach(object item in Data.Array(d,"actions")) { string id=Data.Text((Dictionary<string,object>)item,"id",""); if(id!="calculate" && id!="import" && id!="add_target" && id!="undo" && id!="save" && id!="update") orderedActions.Add(item); } }
                 foreach(object item in orderedActions) {
                     var action=(Dictionary<string,object>)item; string command=Data.Text(action,"id","");
-                    Action clicked=delegate { if(host.Frozen) return; if(page=="alchemy" && (command=="add_target" || command=="add_resource" || command=="add_path")) { string count=command=="add_target" ? "targets" : command=="add_resource" ? "resources" : "paths"; int index; Int32.TryParse(Data.Text(Raw(),count,"0"),out index); pendingEditorSection=(command=="add_target" ? "产出目标 " : command=="add_resource" ? "独立库存 " : "明确指定前置生产路径 ")+(index+1)+(command=="add_target" || command=="add_resource" ? " ·" : ""); } Flush(); host.Send("game_action","page",page,"command",command=="save" ? "name_plan" : command,"values",Raw(),"draft_revision",revision,"settings_revision",Data.Text(action,"settings_revision","")); };
+                    Action clicked=delegate { if(host.Frozen) return; if(page=="alchemy" && (command=="add_target" || command=="add_resource" || command=="add_path")) { string count=command=="add_target" ? "targets" : command=="add_resource" ? "resources" : "paths"; int index; Int32.TryParse(Data.Text(values,count,"0"),out index); pendingEditorSection=(command=="add_target" ? "产出目标 " : command=="add_resource" ? "独立库存 " : "明确指定前置生产路径 ")+(index+1)+(command=="add_target" || command=="add_resource" ? " ·" : ""); } Flush(); host.Send("game_action","page",page,"command",command=="save" ? "name_plan" : command,"values",Raw(),"draft_revision",revision,"settings_revision",Data.Text(action,"settings_revision","")); };
                     string label=Data.Text(action,"text",""), reason=Data.Text(action,"reason",""); bool disabled=Data.Flag(action,"disabled"); bool allReveal=command=="enable_all_reveal" || command=="disable_all_reveal"; if(page=="inventory" && Data.Text(d,"selected","").Length==0 && !allReveal) continue;
                     if(page=="backups" && command=="backup_preview" && Data.Array(d,"rows").Length==0) continue;
                     if(page=="map" && command=="map_hide" && !Data.Flag(d,"map_revealed")) continue;
-                    bool direct=command==primaryCommand || page=="inventory" && (allReveal || command=="reference" || command=="hide_reveal") || page=="map" && (command=="reload" || command=="map_hide") || page=="backups" && command=="reload" || page=="inventory" && (command=="equip_a" || command=="equip_b") || page=="alchemy" && (command=="add_target" || command=="import");
+                    bool direct=command==primaryCommand || page=="inventory" && (allReveal || command=="reference" || command=="hide_reveal") || page=="map" && (command=="reload" || command=="map_hide") || page=="backups" && command=="reload" || page=="inventory" && (command=="equip_a" || command=="equip_b") || page=="alchemy" && (command=="add_target" || command=="import" || command=="resources_previous" || command=="resources_next");
                     if(page=="alchemy" && command=="import") label="带入库存";
                     if(command=="calculate" && page=="equipment") label="比较装备";
                     if(command=="calculate" && page=="alchemy") label="计算";
@@ -624,7 +660,7 @@ namespace Denghuo.Native {
             UpdateActions(); FlushEdit();
         }
         public Dictionary<string,object> Raw() { var raw=Data.Map("values",fields.Raw(),"note",UI.Note(note.Text),"draft_revision",draftRevision); Host.CaptureSaveDraft(raw); return raw; }
-        public void FlushEdit() { if(!changed) return; changed=false; var raw=Raw(); Host.Send("edit","surface","lookup","values",raw["values"],"note",raw["note"],"draft_revision",draftRevision); }
+        public void FlushEdit() { if(!changed) return; var raw=Raw(); if(Host.Send("edit","surface","lookup","values",raw["values"],"note",raw["note"],"draft_revision",draftRevision)) changed=false; }
         public void FocusSearch() { SetMode("search"); search.Focus(); search.SelectAll(); }
         void AddResultButton(Button button,int index) {
             button.KeyDown+=delegate(object sender,KeyEventArgs e) { if(e.Key==Key.Down && index+1<resultButtons.Count) { resultButtons[index+1].Focus(); e.Handled=true; } else if(e.Key==Key.Up) { if(index>0) resultButtons[index-1].Focus(); else search.Focus(); e.Handled=true; } };
@@ -862,7 +898,7 @@ namespace Denghuo.Native {
         }
         void Edited() { if(rendering || !initialized || Host.Frozen) return; ++draftRevision; changed=Dirty=true; feedback.Text="已修改，尚未保存"; FlushEdit(); }
         public Dictionary<string,object> Raw() { var v=new Dictionary<string,object>(); var b=new Dictionary<string,object>(); foreach(var pair in values) { var check=pair.Value as CheckBox; var combo=pair.Value as ComboBox; var text=pair.Value as TextBox; v[pair.Key]=check!=null ? (object)(check.IsChecked==true) : combo!=null ? Convert.ToString(combo.SelectedItem) : text.Text; } foreach(var pair in bindings) b[pair.Key]=pair.Value.Text; return Data.Map("values",v,"bindings",b,"draft_revision",draftRevision); }
-        public void FlushEdit() { if(!initialized || !changed) return; changed=false; var raw=Raw(); Host.Send("settings_edit","surface","settings","values",raw["values"],"bindings",raw["bindings"],"draft_revision",draftRevision); }
+        public void FlushEdit() { if(!initialized || !changed) return; var raw=Raw(); if(Host.Send("settings_edit","surface","settings","values",raw["values"],"bindings",raw["bindings"],"draft_revision",draftRevision)) changed=false; }
         public void Render(Dictionary<string,object> d) { persistence.IsEnabled=!Data.Flag(d,"io_busy"); if(Data.Number(d,"draft_revision")<draftRevision) return; rendering=true; try { draftRevision=Data.Number(d,"draft_revision"); var v=Data.Object(d,"values"); var b=Data.Object(d,"bindings"); foreach(var pair in values) { var check=pair.Value as CheckBox; var combo=pair.Value as ComboBox; var text=pair.Value as TextBox; if(check!=null) check.IsChecked=Data.Flag(v,pair.Key); else if(combo!=null) { string value=Data.Text(v,pair.Key,""); if(!combo.Items.Contains(value)) combo.Items.Add(value); combo.SelectedItem=value; } else UI.Replace(text,Data.Text(v,pair.Key,"")); } foreach(var pair in bindings) UI.Replace(pair.Value,Data.Text(b,pair.Key,"")); feedback.Text=Data.Text(d,"status",""); status.Text=Data.Text(d,"registration",""); Dirty=Data.Flag(d,"dirty"); initialized=true; } finally { rendering=false; } }
     }
 

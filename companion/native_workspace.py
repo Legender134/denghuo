@@ -4,9 +4,9 @@ from __future__ import annotations
 import copy
 import json
 import re
-from datetime import datetime, timezone
 import webbrowser
 
+from .formatting import plan_updated_text
 from .native_host import Value, TextState, NativeWindow, binding_token
 from .quick_reference import detail_text
 
@@ -14,14 +14,6 @@ ITEM_CATEGORIES = {'药剂': 'items.potions.', '卷轴': 'items.scrolls.',
                    '武器': 'items.weapon.', '护甲': 'items.armor.',
                    '戒指': 'items.rings.', '法杖': 'items.wands.', '食物': 'items.food.'}
 PAGE_SIZE = 30
-
-
-def plan_updated_text(stamp):
-    """Workspace timestamps may predate Windows local-time support."""
-    try:
-        return datetime.fromtimestamp(stamp, timezone.utc).astimezone().strftime('%Y-%m-%d %H:%M')
-    except (ValueError, OSError, OverflowError):
-        return '时间超出本机显示范围'
 
 
 class Rows:
@@ -584,7 +576,8 @@ class NumericLookup:
                 raise ValueError('请填写全部显示的参数')
             # The actual detail bounds determine whether this entry supports signed equipment levels.
             signed = any(field['key'] == 'level' and field.get('min', 0) < 0 for field in self.inputs)
-            integer_parameters(raw, signed_equipment=signed, health_fields=raw)
+            integer_parameters(raw, signed_equipment=signed, health_fields=raw,
+                               zero_talent=self.identity.startswith('actors.hero.talent.'))
             for field in self.inputs:
                 number = float(raw[field['key']])
                 if not field.get('min', number) <= number <= field.get('max', number):

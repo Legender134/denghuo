@@ -3,15 +3,86 @@ import copy
 import json
 import os
 import time
+from queue import Queue
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 from tests.test_native_controllers import ControllerFixture
 from companion.game_workspace import GameWorkspace
+from companion.native_host import MAX_LINE, NativeHost
 from companion.character_scene import calculate_scene, empty_scene
 
 
 class GameWorkspaceTests(ControllerFixture):
+    def test_alchemy_real_frames_share_catalog_and_round_trip_every_inventory_page(self):
+        host = NativeHost.__new__(NativeHost)
+        host.session, host.closed, host.serial, host.revision = 'x'*32, False, 0, 0
+        host.error, host.outgoing = self.fail, Queue()
+        workspace = self.workspace
+        workspace.host = host
+        def drain():
+            frames = []
+            while not host.outgoing.empty():
+                wire = host.outgoing.get_nowait()
+                self.assertTrue(wire.endswith(b'\n'))
+                self.assertLessEqual(len(wire), MAX_LINE)
+                frames.append(json.loads(wire))
+            return frames
+        for count in (1, 64, 256):
+            with self.subTest(count=count):
+                workspace.resource_page = 0
+                raw = {'targets':'1', 't0.recipe':'potion-healing', 'resources':str(count), 'paths':'0'}
+                for i in range(count):
+                    raw.update({f'r{i}.id':'items.wands.wandoffireblast', f'r{i}.quantity':f' 旧🕯{i} ',
+                                f'r{i}.origin':'known', f'r{i}.reserve':'1'})
+                workspace.raw['alchemy'] = raw
+                workspace.emit('alchemy')
+                seen = []
+                while True:
+                    frames = drain()
+                    if count==1 and not seen:
+                        catalog = frames.pop(0)
+                        self.assertEqual(catalog['action'], 'game_options')
+                        self.assertGreater(len(catalog['option_sets']['items']), 180)
+                    self.assertEqual([frame['action'] for frame in frames], ['game_state'])
+                    page = frames[0]
+                    self.assertEqual(page['options_version'], catalog['version_id'])
+                    for spec in page['fields']:
+                        if spec.get('options_id'):
+                            self.assertNotIn('choices', spec)
+                        if spec.get('options_id') == 'items':
+                            self.assertEqual(page['raw'][spec['key']], 'items.wands.wandoffireblast')
+                            seen.append(int(spec['key'][1:-3]))
+                    if not any(cmd['id']=='resources_next' for cmd in page['actions']):
+                        break
+                    workspace.handle({'page':'alchemy', 'command':'resources_next', 'values':page['raw']})
+                self.assertEqual(seen, list(range(count)))
+                workspace.edit_visible('alchemy', {f'r{count-1}.quantity':' 末页🕯 '})
+                captured = workspace.drafts()['alchemy']['values']
+                self.assertEqual(captured[f'r{count-1}.quantity'], ' 末页🕯 ')
+                if count>1:
+                    self.assertEqual(captured['r0.quantity'], ' 旧🕯0 ')
+                    workspace.handle({'page':'alchemy', 'command':'remove_resource'})
+                    workspace.edit_visible('alchemy', page['raw'])
+                    self.assertEqual(workspace.raw['alchemy']['resources'], str(count-1))
+                    self.assertNotIn(f'r{count-1}.id', workspace.raw['alchemy'])
+                    workspace.handle({'page':'alchemy', 'command':'add_resource'})
+                    self.assertEqual(workspace.raw['alchemy']['resources'], str(count))
+                    self.assertEqual(workspace.raw['alchemy'][f'r{count-1}.quantity'], '')
+                    drain()
+        # All targets can reference the same 256 instances, including off-screen rows.
+        raw = workspace.raw['alchemy']
+        raw.update(targets='64', **{'r255.id': 'items.wands.wandoffireblast'})
+        for i in range(64):
+            raw[f't{i}.recipe'] = 'resin'
+        workspace.emit('alchemy')
+        state, = drain()
+        self.assertEqual(list(state['inventory_options']), ['instances.wands'])
+        self.assertEqual(len(state['inventory_options']['instances.wands']['choices']), 257)
+        selectors = [field for field in state['fields'] if field.get('options_id')=='instances.wands']
+        self.assertEqual(len(selectors), 64)
+        self.assertTrue(all('choices' not in field for field in selectors))
+
     def test_selecting_another_floor_does_not_display_the_current_map_as_its_preview(self):
         _, slot = self.saved_game()
         game = json.loads((slot/'game.dat').read_text('utf8'))
@@ -380,7 +451,9 @@ class GameWorkspaceTests(ControllerFixture):
         from tests.test_character_scene import game,ring
         for condition,fields in [('known',{}),('unknown_level',{'levelKnown':False}),('unknown_curse',{'cursedKnown':False})]:
             with self.subTest(condition=condition):
-                fixture=GameWorkspaceTests();fixture.setUp();root,slot=fixture.saved_game()
+                fixture=GameWorkspaceTests()
+                self.addCleanup(fixture.doCleanups)
+                fixture.setUp();root,slot=fixture.saved_game()
                 data=game(ring=ring(**fields));data.update(challenges=0,generated_levels=[2],branch=0,seed=9)
                 (slot/'game.dat').write_text(json.dumps(data),encoding='utf-8')
                 stamp=(slot/'game.dat').stat().st_mtime_ns+1_000_000_000
@@ -838,7 +911,7 @@ class GameWorkspaceTests(ControllerFixture):
                 baseline = copy.deepcopy(self.workspace.raw[page])
                 state = [d for action, d in self.host.commands if action == 'game_state' and d['page'] == page][-1]
                 ui_raw = {**state['raw'], **{spec['key']: spec['raw'] for spec in state['fields']}}
-                self.workspace.edit(page, ui_raw)
+                self.workspace.edit_visible(page, ui_raw)
                 self.assertIn(page, self.workspace.calculated)
                 self.assertNotIn(page, self.workspace.dirty)
                 raw = {**baseline, key: '1e'}
@@ -991,6 +1064,21 @@ class GameWorkspaceTests(ControllerFixture):
         self.assertEqual(self.workspace.sources['equipment']['mode'], 'example')
         self.assertIn('手填', self.workspace.sources['equipment']['fields']['character_scene'])
         self.assertIn('含手填假设', self.host.commands[-1][1]['task_source']['brief'])
+
+    def test_alchemy_calculation_includes_off_page_item_state_and_validates_raw(self):
+        from tests.test_alchemy_flow import params, goal, stock
+        inventory = [stock('items.wands.wandofmagicmissile', key=f'wand-{i}',
+                           state={'base_level': i % 3, 'public_level': 3, 'cursed': False})
+                     for i in range(256)]
+        original = params([goal('resin', 6, {'source_keys': ['wand-0', 'wand-255']})], inventory, energy=5)
+        self.workspace.load_alchemy(original)
+        for page in (0, 21):
+            self.workspace.resource_page = page
+            self.assertEqual(self.workspace.alchemy_args(), original)
+        self.workspace.raw['alchemy']['r0.state.base_level'] = ' 1e '
+        with self.assertRaisesRegex(ValueError, '公开基础等级'):
+            self.workspace.alchemy_args()
+        self.assertEqual(self.workspace.raw['alchemy']['r0.state.base_level'], ' 1e ')
 
     def test_alchemy_saved_instance_keys_and_hidden_state_roundtrip(self):
         from tests.test_alchemy_flow import params, goal, stock

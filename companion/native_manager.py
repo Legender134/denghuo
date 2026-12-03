@@ -253,11 +253,21 @@ class NativeManager:
             except (ValueError, OSError, RuntimeError) as exc:
                 message += '\n草稿副本尚未保存：'+str(exc)+'；本次会话原始输入仍保留。'
         self.manager.action_error, self.manager.action_error_until = message, time.monotonic()+30
-        if process and process.poll() is None and not failed and not self.host.outgoing.full():
-            self.host.command('error', message=message)
-        elif os.name == 'nt':
+        native_visible = not failed and any(self.host.visibility.values())
+        notified = False
+        if native_visible and process and process.poll() is None and not self.host.outgoing.full():
+            notified = self.host.command('error', message=message)
+        if not notified and getattr(self.manager, 'tray', None):
+            try:
+                self.manager.tray.icon.notify(message, '灯火 · 原生窗口')
+                notified = True
+            except (OSError, NotImplementedError):
+                logging.warning('Tray notification unavailable')
+        if not notified and os.name == 'nt' and not native_visible and not self.manager.root.winfo_viewable():
             import ctypes
-            ctypes.windll.user32.MessageBoxW(None, message, '灯火 · 原生窗口不可用', 0x30)
+            threading.Thread(target=ctypes.windll.user32.MessageBoxW,
+                args=(None, message, '灯火 · 原生窗口不可用', 0x30), daemon=True,
+                name='native-error-notice').start()
         logging.error('Native controls unavailable: %s', message)
 
     def lookup(self):
@@ -382,7 +392,7 @@ class NativeManager:
             self.manager.play_settings.handle({'action': 'settings_edit', **item['settings']})
         if item.get('game') and getattr(self, 'workspace', None):
             if not isinstance(item['game'], dict): raise ValueError('工作区退出草稿格式无效；原始输入仍保留')
-            for page, values in item['game'].items(): self.workspace.edit(page, values)
+            for page, values in item['game'].items(): self.workspace.edit_visible(page, values)
         decision = item.get('decision')
         if decision not in ('clean', 'saved', 'discard', 'cancel'):
             raise ValueError('退出选择无效；原始草稿仍保留。')
@@ -597,8 +607,7 @@ class NativeManager:
             + [snap.get('settings',{}).get(key) for key in ('save_root','mode')])
 
     def floor_state(self, snap):
-        from .floor_guide import floor_encounters
-        from .reference import native_artwork, native_item_artwork
+        from .reference import native_item_artwork
         data = snap.get('data') or {}
         token = self.floor_token(snap)
         available = bool(type(data.get('depth')) is int and not snap.get('error') and snap['settings']['mode']=='save')
@@ -620,47 +629,6 @@ class NativeManager:
         result['caption']+=f" · 按角色等级 {hero.get('level','未确认')} 参考"
         result['warning'] = ('版本未确认 · 仅作参考' if data.get('version') != self.session.catalog.data['version_code'] else
                              '挑战未确认 · 普通条件参考' if not data.get('challenges_known') else '')
-        key = binding_token([data.get(k) for k in ('depth','branch','version','challenges_mask','challenges_known')]+[data.get('hero',{}).get('level')])
-        if key!=getattr(self,'_floor_public_key',None):
-            guide = floor_encounters({'depth':data['depth'],'branch':data.get('branch',0),'version':data.get('version'),
-                'challenges':data.get('challenges_mask') if data.get('challenges_known') else None},self.session.catalog)
-            rows=[];groups={}
-            self._floor_reference_rows={r.get('reference_key',r['id']):r for r in guide['rows']}
-            def leaf(identity,text,detail=''): return {'id':identity,'text':text,'detail':detail or text}
-            hero = data.get('hero',{}).get('level')
-            hero = hero if type(hero) is int and 1<=hero<=30 else 1
-            for row in guide['rows']:
-                detail=self.session.values.detail(row['id'],{'depth':row.get('reference_depth',data['depth']),'hero_level':hero,'loot_count':0,**row.get('reference_params',{})})
-                calculation_params=[f"{field['label']}：{field['value']}" for field in detail['inputs']
-                                    if field['key'] not in ('depth','hero_level','loot_count','wealth_bonus','stronger_bosses')]
-                blocks=[]
-                for i,block in enumerate(detail['blocks']):
-                    children=[]
-                    for j,value in enumerate(block.get('values',[])):
-                        title=f"{value['label']}：{value['value']} {value.get('unit','')}".strip()
-                        children.append(leaf(f'v-{i}-{j}',title,'\n'.join(filter(None,[title,value.get('condition')]))))
-                    for j,cells in enumerate(block.get('rows',[])):
-                        text=' · '.join(str(c) for c in cells[:3])
-                        full='\n'.join(f'{label}：{cell}' for label,cell in zip(block['columns'],cells))
-                        children.append(leaf(f'r-{i}-{j}',text,full))
-                    if block['title']=='特殊攻击与机制' and calculation_params:
-                        description='本次参考参数 · '+'；'.join(calculation_params)
-                        children.insert(0,leaf('reference-params',description,description+'\n这些是可在完整资料调整的示例条件，未读取敌人的当前状态。'))
-                    blocks.append({'id':'b-'+str(i),'text':block['title'],'detail':block.get('note',''),'children':children})
-                name=row['name']+('' if row['group']=='普通轮换' else ' · '+row['group'])
-                node={'id':row.get('reference_key',row['id']),'text':f"{name} · 生命 {row['hp']} · 普攻 {row['damage']} · 减伤 {row['dr']}",
-                    'detail':row['condition']+f'\n本层条件参考；角色等级 {hero}；累计成功掉落示例0次。实际财富、掉落次数、临时状态另查完整数值。',
-                    'children':blocks, 'name':name, 'quick':f"生命 {row['hp']} · 攻击 {row['damage']} · 减伤 {row['dr']}", 'artwork': native_artwork(row['id'])}
-                group=row.get('fold_group')
-                if group:
-                    if group not in groups:
-                        groups[group]={'id':'group-'+group,'text':group,'children':[]}
-                        rows.append(groups[group])
-                    groups[group]['children'].append(node)
-                else: rows.append(node)
-            for group in groups.values(): group['text']+=f" · {len(group['children'])} 种"
-            self._floor_public_key,self._floor_public_nodes=key,{'id':'monsters','text':f"本层可能出现的怪物 · {len(guide['rows'])} 种",
-                'detail':guide['note'],'children':rows,'expanded':False}
         contents=[]
         if hidden:
             floor=hidden['result']
@@ -693,7 +661,7 @@ class NativeManager:
                         'children':entries})
         result['nodes']=[{'id':'hidden','text':'本层隐藏内容 · '+('已主动揭示' if hidden else '尚未揭示'),
             'detail':hidden['result']['note'] if hidden else '点击“揭示本层隐藏内容”后只读查看；保存快照更新后自动收起。',
-            'children':contents,'expanded':bool(hidden)},self._floor_public_nodes]
+            'children':contents,'expanded':bool(hidden)}]
         return result
 
     def reveal_floor(self, item):
@@ -811,8 +779,13 @@ class NativeManager:
                 snap=self.session.snapshot()
                 if item.get('token')!=self.floor_token(snap): raise ValueError('楼层参考已更新，请重新选择。')
                 identity=item.get('id')
-                self.floor_state(snap)
-                rows=getattr(self,'_floor_reference_rows',{}) if snap.get('data') and not snap.get('error') and snap['settings']['mode']=='save' else {}
+                from .floor_guide import floor_encounters
+                data = snap.get('data') or {}
+                rows = {}
+                if type(data.get('depth')) is int and not snap.get('error') and snap['settings']['mode'] == 'save':
+                    guide = floor_encounters({'depth': data['depth'], 'branch': data.get('branch', 0),
+                        'version': data.get('version'), 'challenges': data.get('challenges_mask') if data.get('challenges_known') else None}, self.session.catalog)
+                    rows = {row.get('reference_key', row['id']): row for row in guide['rows']}
                 if identity not in rows:
                     raise ValueError('请从本层可能出现的怪物选择。')
                 hero=snap['data'].get('hero',{}).get('level')
@@ -923,7 +896,7 @@ class NativeManager:
         else:
             raise ValueError('此草稿属于完整面板，请在完整面板中载入；尚未应用。')
 
-    def update(self, snap, force=False):
+    def update(self, snap, force=False, decisions=None):
         self.process_exit()
         data = snap.get('data') or {}
         hero = data.get('hero', {})
@@ -951,7 +924,8 @@ class NativeManager:
         texts += [tip['title']+'\n'+tip['body'] for tip in data.get('tips', [])]
         references, reference_texts, reference_groups, resources, risk_titles = [], [], [], [], {}
         try:
-            decisions = self.session.decisions(snap)
+            if decisions is None:
+                decisions = self.session.decisions(snap)
             for risk in decisions['risks']:
                 if risk['id'] == 'boss_next':
                     boss = risk['references'][0] if len(risk['references']) == 1 else None
@@ -998,7 +972,7 @@ class NativeManager:
         selected_slot = snap.get('active_slot') or snap['settings']['slot']
         source_text += f" · 槽位 {selected_slot if selected_slot != 'auto' else '自动'}"
         if snap.get('modified'):
-            from .native_workspace import plan_updated_text
+            from .formatting import plan_updated_text
             source_text += ' · '+plan_updated_text(snap['modified'])+' 保存'
         from .reference import native_artwork
         advice = sorted(data.get('tips', []), key=lambda tip: {'critical': 0, 'warning': 1}.get(tip.get('severity'), 2))
@@ -1047,22 +1021,22 @@ class NativeManager:
             state['error'] = self.finished_exit_message(self.exit_state)
         signature = json.dumps(state, ensure_ascii=False, sort_keys=True)
         if force or signature != self.signature:
-            self.signature = signature
-            self.host.command('manager_state', **state)
+            if self.host.command('manager_state', **state):
+                self.signature = signature
         workspace = getattr(self, 'workspace', None)
         if workspace and workspace.page in workspace.raw:
             task_origin = workspace.source_status(workspace.page, snap)
             signature = json.dumps([workspace.page, task_origin], ensure_ascii=False, sort_keys=True)
             if signature != getattr(self, '_task_source_signature', None):
-                self._task_source_signature = signature
-                workspace.emit(workspace.page)
+                if workspace.emit(workspace.page):
+                    self._task_source_signature = signature
         if workspace and workspace.sync_map_source(snap):
             workspace.emit('map')
         if workspace and workspace.page == 'inventory':
             current = binding_token([snap.get('started'), snap.get('revision'), snap.get('settings_revision'), snap.get('error')])
             if current != getattr(self, '_inventory_revision', None):
-                self._inventory_revision = current
-                workspace.emit('inventory')
+                if workspace.emit('inventory'):
+                    self._inventory_revision = current
         if self.manager.play_settings:
             self.manager.play_settings.emit()
         self.report_drafts()

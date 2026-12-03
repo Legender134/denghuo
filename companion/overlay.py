@@ -549,7 +549,8 @@ class Overlay:
             self.health.delete("all")
         selected = snap["settings"]["slot"]
         self.slot.current(0 if selected == "auto" else selected)
-        if key != self.last_key:
+        fallback_decisions = None
+        if not self.native_ui.host.ready and key != self.last_key:
             self.last_key = key
             scroll_top = self.canvas.canvasy(0)
             for child in self.cards.winfo_children():
@@ -575,20 +576,21 @@ class Overlay:
                 tk.Label(card, text=tip["title"], bg=PANEL, fg=color, wraplength=wrap, justify="left", anchor="w", font=("Microsoft YaHei UI", 10, "bold")).pack(fill="x")
                 tk.Label(card, text=tip["body"], bg=PANEL, fg="#a5b79e", wraplength=wrap, justify="left", anchor="w", font=("Microsoft YaHei UI", 9)).pack(fill="x", pady=(6, 0))
             try:
-                decisions = self.session.decisions(snap)
-                for risk in decisions['risks']:
+                fallback_decisions = self.session.decisions(snap)
+                for risk in fallback_decisions['risks']:
                     for reference in risk['references']:
                         self.button(self.cards, risk['title']+' · '+reference['name']+'资料',
                                     lambda row=reference: self.open_reference(row)).pack(fill='x', pady=(0, 4))
-                for option in decisions['options']:
+                for option in fallback_decisions['options']:
                     card = tk.Frame(self.cards, bg=PANEL, padx=12, pady=8)
                     card.pack(fill='x', pady=(0, 8))
                     bounds = '\n'.join(text for text in (option['restriction'], option['calculation_missing'], option['note']) if text)
-                    tk.Label(card, text=option['name']+f" ×{option['quantity']} · "+decisions['source']['label']+'\n'+bounds,
+                    tk.Label(card, text=option['name']+f" ×{option['quantity']} · "+fallback_decisions['source']['label']+'\n'+bounds,
                              bg=PANEL, fg=FG, justify='left', anchor='w', wraplength=wrap).pack(fill='x')
                     self.button(card, option['purpose']+'（参考参数）',
                                 lambda row=option, note=bounds: self.open_reference(row, row['source'], note)).pack(fill='x', pady=(4, 0))
             except (ValueError, KeyError, OSError):
+                fallback_decisions = {'risks': [], 'options': []}
                 logging.exception('Context reference unavailable')
             self.root.after_idle(self.restore_scroll, scroll_top)
             prefix = '旧信息记录 · ' if data and snap['stale'] else ''
@@ -597,7 +599,7 @@ class Overlay:
             self.compact_tip.configure(text=prefix+summary, wraplength=max(1,self.canvas.winfo_width()-8))
             if self.compact:
                 self.resize_compact()
-        self.native_ui.update(snap)
+        self.native_ui.update(snap, decisions=fallback_decisions)
         self.tick_id = self.root.after(1000, self.tick)
 
     def destroy_window(self):

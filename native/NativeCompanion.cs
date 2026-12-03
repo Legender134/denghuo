@@ -61,6 +61,14 @@ namespace Denghuo.Native {
         readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength=MaxLine, RecursionLimit=64 };
         readonly DispatcherTimer timer = new DispatcherTimer();
         readonly ExitRequests exitRequests = new ExitRequests();
+        static int _modalDepth;
+        readonly List<Dictionary<string,object>> deferredViews = new List<Dictionary<string,object>>();
+        string optionsVersion;
+        Dictionary<string,object> optionSets;
+        public static T Modal<T>(Func<T> show) {
+            ++_modalDepth;
+            try { return show(); } finally { --_modalDepth; }
+        }
         long request, revision;
         bool stopping;
         public bool Frozen;
@@ -84,19 +92,68 @@ namespace Denghuo.Native {
             // reentrant ticks, while a modal dispatcher still accepts queued work.
             timer.Interval=TimeSpan.FromMilliseconds(30); timer.Tick+=delegate { Application.Current.Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(Drain)); }; timer.Start();
         }
-        public void Send(string action,params object[] pairs) {
-            if(stopping) return;
+        public bool Send(string action,params object[] pairs) {
+            if(stopping) return false;
             var value=Data.Map(pairs); value["version"]=1; value["session"]=session; value["request"]=++request; value["revision"]=revision; value["action"]=action;
-            string line=json.Serialize(value); if(line.Length>MaxLine || !outgoing.TryAdd(line)) Fail("窗口暂时繁忙，草稿仍保留；请稍后重试。");
+            try {
+                string line=json.Serialize(value);
+                if(FitsFrame(line) && (action=="exit_decision" || outgoing.Count<126) && outgoing.TryAdd(line)) return true;
+            } catch(InvalidOperationException) { /* The serializer can reject oversized strings first. */ }
+            Fail("窗口暂时繁忙或内容过大，草稿仍保留；请稍后重试。");
+            return false;
         }
-        void Read() { try { using(var reader=new StreamReader(Console.OpenStandardInput(),new UTF8Encoding(false,true),false,4096)) {
-            var line=new StringBuilder(); int ch; while((ch=reader.Read())>=0 && !stopping) { if(ch=='\n') { if(!incoming.TryAdd(line.ToString(),500)) throw new IOException("原生输入队列已满"); line.Length=0; } else if(ch!='\r') { line.Append((char)ch); if(line.Length>MaxLine) throw new IOException("协议行超出限制"); } }
-        }} catch(Exception e) { Console.Error.WriteLine(e.Message); } incoming.TryAdd("{\"action\":\"eof\"}",500); }
-        void Write() { try { using(var writer=new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false),4096)) { writer.AutoFlush=true; foreach(string line in outgoing.GetConsumingEnumerable()) writer.WriteLine(line); } } catch(Exception e) { Console.Error.WriteLine(e.Message); } }
-        void Drain() { if(stopping) return; string line; for(int i=0;i<48 && incoming.TryTake(out line);i++) { try {
-            var d=json.Deserialize<Dictionary<string,object>>(line); string action=Data.Text(d,"action",""); if(action=="eof") { Shutdown(); return; }
-            if(Data.Number(d,"version")!=1 || Data.Text(d,"session","")!=session) throw new IOException("原生协议身份不匹配"); revision=Math.Max(revision,Data.Number(d,"revision"));
+        internal static bool FitsFrame(string line) { return Encoding.UTF8.GetByteCount(line) + 1 <= MaxLine; }
+        void Read() {
+            try { using(var reader=new StreamReader(Console.OpenStandardInput(),new UTF8Encoding(false,true),false,4096)) {
+                var buffer=new StringBuilder(); int ch;
+                while(!stopping && (ch=reader.Read())>=0) {
+                    if(ch=='\n') {
+                        string line=buffer.ToString();
+                        if(!FitsFrame(line)) throw new IOException("协议行超出限制");
+                        incoming.Add(line); buffer.Length=0;
+                    } else {
+                        if(buffer.Length>=MaxLine-1) throw new IOException("协议行超出限制");
+                        buffer.Append((char)ch);
+                    }
+                }
+            }} catch(Exception e) { Console.Error.WriteLine(e.Message); }
+            incoming.Add("{\"action\":\"eof\"}");
+        }
+        void Write() { try { using(var writer=new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false),4096)) { writer.NewLine="\n"; writer.AutoFlush=true; foreach(string line in outgoing.GetConsumingEnumerable()) writer.WriteLine(line); } } catch(Exception e) { Console.Error.WriteLine(e.Message); } }
+        static string ViewKey(Dictionary<string,object> d) {
+            string action=Data.Text(d,"action","");
             switch(action) {
+                case "game_state": return action+"/"+Data.Text(d,"page","");
+                case "manager_state": case "lookup_state": case "settings_state": case "plans":
+                case "game_bounds": case "window_layout": return action;
+                default: return null;
+            }
+        }
+        void Drain() {
+            for(int i=0;i<48 && !stopping;i++) {
+                try {
+                    Dictionary<string,object> d;
+                    if(_modalDepth==0 && deferredViews.Count>0) {
+                        d=deferredViews[0]; deferredViews.RemoveAt(0);
+                    } else {
+                        string line; if(!incoming.TryTake(out line)) break;
+                        d=json.Deserialize<Dictionary<string,object>>(line);
+                        if(Data.Text(d,"action","")=="eof") { Shutdown(); return; }
+                        if(Data.Number(d,"version")!=1 || Data.Text(d,"session","")!=session) throw new IOException("原生协议身份不匹配");
+                        revision=Math.Max(revision,Data.Number(d,"revision"));
+                        string key=ViewKey(d);
+                        if(_modalDepth>0 && key!=null) {
+                            deferredViews.RemoveAll(delegate(Dictionary<string,object> old) { return ViewKey(old)==key; });
+                            deferredViews.Add(d); continue;
+                        }
+                    }
+                    Dispatch(d);
+                } catch(Exception e) { Fail("窗口操作未完成："+e.Message); }
+            }
+            if(!stopping && !Frozen && outgoing.Count<126) { Lookup.FlushEdit(); Settings.FlushEdit(); Manager.RetryTaskEdits(); }
+        }
+        void Dispatch(Dictionary<string,object> d) {
+            switch(Data.Text(d,"action","")) {
                 case "show": ShowSurface(Data.Text(d,"surface","manager"),Data.Flag(d,"preserve_view")); break;
                 case "hide": HideSurface(Data.Text(d,"surface","manager")); break;
                 case "minimize_manager": if(!Frozen) Manager.WindowState=WindowState.Minimized; break;
@@ -112,7 +169,25 @@ namespace Denghuo.Native {
                         if(!GameFocus.EscapeDown) Manager.Collapse();
                     }
                     Send("collapse_result","returned",returned && GameFocus.OwnsForeground(Data.Object(d,"game")),"game_pid",Data.Number(Data.Object(d,"game"),"pid")); break;
-                case "game_state": Manager.RenderTask(d); break;
+                case "game_options":
+                    optionsVersion=Data.Text(d,"version_id",""); optionSets=Data.Object(d,"option_sets"); break;
+                case "game_state":
+                    var instances=Data.Object(d,"inventory_options");
+                    foreach(object item in Data.Array(d,"fields")) {
+                        var field=(Dictionary<string,object>)item;
+                        if(!field.ContainsKey("options_id")) continue;
+                        if(optionsVersion!=Data.Text(d,"options_version","") || optionSets==null) throw new IOException("请重新载入炼金选项");
+                        string id=Data.Text(field,"options_id","");
+                        if(instances.ContainsKey(id)) {
+                            var set=Data.Object(instances,id);
+                            field["options_version"]=Data.Text(set,"version","");
+                            field["choices"]=Data.Array(set,"choices");
+                        } else {
+                            field["options_version"]=optionsVersion;
+                            field["choices"]=optionSets[id];
+                        }
+                    }
+                    Manager.RenderTask(d); break;
                 case "game_show": if(!Frozen) { ShowSurface("manager"); Manager.ShowPage(Data.Text(d,"page","inventory")); } break;
                 case "game_confirm": GameConfirm(d); break;
                 case "lookup_state": Lookup.Render(d); Manager.FitContent(); break;
@@ -133,7 +208,7 @@ namespace Denghuo.Native {
                 case "error": Fail(Data.Text(d,"message","操作未完成")); break;
                 case "shutdown": Shutdown(); return;
             }
-        } catch(Exception e) { Fail("窗口操作未完成："+e.Message); } } }
+        }
         public void Fail(string message) { if(Manager!=null) Manager.Error(message); }
         public void VisibilityAll() {
             if(Manager==null) return;
@@ -149,18 +224,25 @@ namespace Denghuo.Native {
             string id=Data.Text(state,"id",""); if(retry ? !exitRequests.IsCurrent(id) : !exitRequests.Begin(id)) return; CloseExitDialog();
             Lookup.FlushEdit(); Settings.FlushEdit(); Manager.FlushTasks(); Manager.FlushLayout(); Frozen=true; SetFrozen(true);
             var lookup=Lookup.Raw(); var settings=Settings.Raw(); bool dirty=Lookup.Dirty || Settings.Dirty || Manager.TasksDirty || SaveDraft!=null || error.Length>0; string decision="clean";
-            if(dirty) { var dialog=Decision("退出灯火",(error.Length>0 ? "保存副本未完成："+error+"\n原始草稿仍保留。\n" : "")+"当前工作区有未保存草稿。退出后将停止后台辅助与自动备份。保存副本会保留全部原始输入。","保存草稿并退出",error.StartsWith("窗口布局未保存") ? "放弃本次布局与草稿并退出" : "放弃草稿并退出"); activeExit=dialog; try { dialog.ShowDialog(); decision=dialog.Decision; } finally { if(activeExit==dialog) activeExit=null; } }
+            if(dirty) { var dialog=Decision("退出灯火",(error.Length>0 ? "保存副本未完成："+error+"\n原始草稿仍保留。\n" : "")+"当前工作区有未保存草稿。退出后将停止后台辅助与自动备份。保存副本会保留全部原始输入。","保存草稿并退出",error.StartsWith("窗口布局未保存") ? "放弃本次布局与草稿并退出" : "放弃草稿并退出"); activeExit=dialog; try { Modal(dialog.ShowDialog); decision=dialog.Decision; } finally { if(activeExit==dialog) activeExit=null; } }
             if(!exitRequests.IsCurrent(id)) return;
-            Send("exit_decision","request_id",id,"decision",decision,"lookup",Lookup.Dirty || SaveDraft!=null ? (object)lookup : null,"settings",Settings.Dirty ? (object)settings : null,"game",Manager.TaskRaw());
+            bool sent=decision=="cancel" ? Send("exit_decision","request_id",id,"decision","cancel") :
+                Send("exit_decision","request_id",id,"decision",decision,"lookup",Lookup.Dirty || SaveDraft!=null ? (object)lookup : null,
+                    "settings",Settings.Dirty ? (object)settings : null,"game",Manager.TaskRaw());
+            if(!sent) {
+                ExitWaiting(state,"退出决定尚未送达。可以重试，或取消退出以继续编辑。",true,true);
+                return;
+            }
             if(decision=="cancel") { CloseExitDialog(); Frozen=false; SetFrozen(false); } else ExitWaiting(state,"正在保存窗口位置与处理草稿；等待期间可取消退出。",true);
         }
-        void ExitWaiting(Dictionary<string,object> state,string message,bool canCancel) {
+        void ExitWaiting(Dictionary<string,object> state,string message,bool canCancel,bool retry=false) {
             string id=Data.Text(state,"id",""); if(!exitRequests.IsCurrent(id)) return; CloseExitDialog();
             var dialog=new Dialog(Manager,"正在结束本次辅助",440,260); dialog.Body.Children.Add(UI.Text(message));
-            bool cancelling=false; Action cancel=delegate { if(!canCancel || cancelling || !exitRequests.IsCurrent(id)) return; cancelling=true; dialog.Actions.IsEnabled=false; dialog.Body.Children.Clear(); dialog.Body.Children.Add(UI.Text("正在取消退出；原始输入仍保留。")); Send("exit_decision","request_id",id,"decision","cancel"); };
+            bool cancelling=false; Action cancel=delegate { if(!canCancel || cancelling || !exitRequests.IsCurrent(id)) return; if(!Send("exit_decision","request_id",id,"decision","cancel")) return; cancelling=true; dialog.Actions.IsEnabled=false; dialog.Body.Children.Clear(); dialog.Body.Children.Add(UI.Text("正在取消退出；原始输入仍保留。")); };
+            if(retry) dialog.Actions.Children.Add(UI.Button("重新确认退出",delegate { ExitRequest(state,"上次提交未送达。",true); }));
             var button=UI.Button("取消退出，返回编辑",cancel); button.IsEnabled=canCancel; dialog.Actions.Children.Add(button); dialog.Closing+=delegate(object sender,System.ComponentModel.CancelEventArgs e) { if(!dialog.Silent) { e.Cancel=true; cancel(); } }; activeExit=dialog; dialog.Show();
         }
-        void Confirm(Dictionary<string,object> d) { Lookup.FlushEdit(); Settings.FlushEdit(); Manager.FlushTasks(); string surface=Data.Text(d,"surface","lookup"),purpose=Data.Text(d,"purpose","replace"); var dialog=Decision(Data.Text(d,"title","替换草稿"),Data.Text(d,"text","请核对当前草稿"),purpose=="settings_reload" ? "保存副本并重新读取" : "保存副本并载入",purpose=="settings_reload" ? "放弃修改并重新读取" : "放弃草稿并载入"); dialog.ShowDialog(); if(purpose=="game_replace") Send("game_action","page",Data.Text(d,"page","equipment"),"command","replace_decision","decision",dialog.Decision); else Send(purpose=="settings_reload" ? "settings_reload_decision" : "replace_decision","surface",surface,"decision",dialog.Decision); }
+        void Confirm(Dictionary<string,object> d) { Lookup.FlushEdit(); Settings.FlushEdit(); Manager.FlushTasks(); string surface=Data.Text(d,"surface","lookup"),purpose=Data.Text(d,"purpose","replace"); var dialog=Decision(Data.Text(d,"title","替换草稿"),Data.Text(d,"text","请核对当前草稿"),purpose=="settings_reload" ? "保存副本并重新读取" : "保存副本并载入",purpose=="settings_reload" ? "放弃修改并重新读取" : "放弃草稿并载入"); Modal(dialog.ShowDialog); if(purpose=="game_replace") Send("game_action","page",Data.Text(d,"page","equipment"),"command","replace_decision","decision",dialog.Decision); else Send(purpose=="settings_reload" ? "settings_reload_decision" : "replace_decision","surface",surface,"decision",dialog.Decision); }
         internal Dialog BackupConfirmation(Dictionary<string,object> d) {
             bool undo=Data.Flag(d,"undo"); string slot=Data.Text(d,"slot",""), root=Data.Text(d,"save_root","");
             var dialog=new Dialog(Manager,undo ? "核对撤回回档" : "核对恢复进度",480,480);
@@ -175,16 +257,16 @@ namespace Denghuo.Native {
             dialog.Actions.Children.Add(execute); dialog.Actions.Children.Add(UI.Button("取消",delegate { dialog.Choose("cancel"); }));
             return dialog;
         }
-        void GameConfirm(Dictionary<string,object> d) { var dialog=BackupConfirmation(d); if(dialog.ShowDialog()==true) Send("game_action","page","backups","command","backup_execute","token",Data.Text(d,"token","")); }
+        void GameConfirm(Dictionary<string,object> d) { var dialog=BackupConfirmation(d); if(Modal(dialog.ShowDialog)==true) Send("game_action","page","backups","command","backup_execute","token",Data.Text(d,"token","")); }
         void GameNamePlan(Dictionary<string,object> d) {
             string page=Data.Text(d,"page",""); var dialog=new NameDialog(Manager,d); activeName=dialog; activeNamePage=page;
             dialog.Changed=delegate { if(!Frozen) Manager.SetTaskPlanMetadata(page,dialog.PlanName,dialog.Note); };
-            try { if(dialog.ShowDialog()==true && !Frozen) { Manager.SetTaskPlanMetadata(page,dialog.PlanName,dialog.Note); Send("game_action","page",page,"command",dialog.UpdateOriginal ? "update" : "save"); } }
+            try { if(Modal(dialog.ShowDialog)==true && !Frozen) { Manager.SetTaskPlanMetadata(page,dialog.PlanName,dialog.Note); Send("game_action","page",page,"command",dialog.UpdateOriginal ? "update" : "save"); } }
             finally { activeName=null; activeNamePage=null; }
         }
         void NamePlan(Dictionary<string,object> d) {
             var dialog=new NameDialog(Manager,d); activeName=dialog; dialog.Changed=delegate { if(!Frozen) Send("save_dialog_edit","surface","lookup","pending_save",dialog.Dirty ? (object)dialog.Raw() : null); };
-            try { if(dialog.ShowDialog()==true && !Frozen) Send("save_named","surface","lookup","name",dialog.PlanName,"note",dialog.Note,"update",dialog.UpdateOriginal); }
+            try { if(Modal(dialog.ShowDialog)==true && !Frozen) Send("save_named","surface","lookup","name",dialog.PlanName,"note",dialog.Note,"update",dialog.UpdateOriginal); }
             finally { activeName=null; if(!Frozen && !stopping) Send("save_dialog_closed","surface","lookup","cancelled",dialog.DialogResult!=true); }
         }
         void Drafts(Dictionary<string,object> d) {
@@ -193,15 +275,15 @@ namespace Denghuo.Native {
                 string[] components=new string[Data.Array(row,"components").Length]; int n=0; foreach(object component in Data.Array(row,"components")) components[n++]=Convert.ToString(component);
                 if(error.Length==0 && !Data.Flag(row,"raw_original")) { if(components.Length>1) { foreach(string component in components) { string selected=component; block.Children.Add(UI.Button("载入 "+selected,delegate { Send("load_draft","id",id,"component",selected,"expected_revision",Data.Text(row,"state_revision","")); dialog.Close(); })); } } else block.Children.Add(UI.Button("载入草稿（不自动应用）",delegate { Send("load_draft","id",id,"component",components.Length==1 ? components[0] : null,"expected_revision",Data.Text(row,"state_revision","")); dialog.Close(); })); }
                 if(Data.Flag(row,"raw_original") && error.Length==0) block.Children.Add(UI.Button("核对及获取原始文件",delegate { Send("inspect_raw_draft","id",id,"expected_revision",Data.Text(row,"state_revision","")); dialog.Close(); }));
-                if(Data.Flag(row,"raw_preservable")) block.Children.Add(UI.Button("保留原始文件并归档",delegate { var confirm=new Dialog(dialog,"保留原始文件",460,370); confirm.Body.Children.Add(UI.Text("此文件无法载入为表单。先独立保留原始文件、核验后移出未完成列表。\n位置："+Data.Text(row,"path","")+"\n"+Data.Text(row,"bytes","")+" 字节\nSHA-256："+Data.Text(row,"sha256",""))); confirm.Actions.Children.Add(UI.Button("确认保留并归档",delegate { confirm.Choose("yes"); })); confirm.Actions.Children.Add(UI.Button("取消",delegate { confirm.Choose("cancel"); })); if(confirm.ShowDialog()==true) { Send("preserve_raw_draft","id",id,"expected_revision",Data.Text(row,"state_revision",""),"confirmed",true,"include_archived",archived.IsChecked==true); dialog.Close(); } }));
+                if(Data.Flag(row,"raw_preservable")) block.Children.Add(UI.Button("保留原始文件并归档",delegate { var confirm=new Dialog(dialog,"保留原始文件",460,370); confirm.Body.Children.Add(UI.Text("此文件无法载入为表单。先独立保留原始文件、核验后移出未完成列表。\n位置："+Data.Text(row,"path","")+"\n"+Data.Text(row,"bytes","")+" 字节\nSHA-256："+Data.Text(row,"sha256",""))); confirm.Actions.Children.Add(UI.Button("确认保留并归档",delegate { confirm.Choose("yes"); })); confirm.Actions.Children.Add(UI.Button("取消",delegate { confirm.Choose("cancel"); })); if(Modal(confirm.ShowDialog)==true) { Send("preserve_raw_draft","id",id,"expected_revision",Data.Text(row,"state_revision",""),"confirmed",true,"include_archived",archived.IsChecked==true); dialog.Close(); } }));
                 else if(error.Length==0 && !Data.Flag(row,"raw_original")) { bool isArchived=Data.Text(row,"state","active")=="archived"; block.Children.Add(UI.Button(isArchived ? "恢复到未完成列表" : "已处理，归档副本",delegate { Send("draft_state","id",id,"state",isArchived ? "active" : "archived","expected_revision",Data.Text(row,"state_revision",""),"include_archived",archived.IsChecked==true); dialog.Close(); })); } dialog.Body.Children.Add(block);
             }
-            if(Data.Array(d,"rows").Length==0) dialog.Body.Children.Add(UI.Text("没有未完成草稿。",13,UI.Muted)); dialog.Actions.Children.Add(UI.Button("返回",delegate { dialog.Close(); })); dialog.ShowDialog();
+            if(Data.Array(d,"rows").Length==0) dialog.Body.Children.Add(UI.Text("没有未完成草稿。",13,UI.Muted)); dialog.Actions.Children.Add(UI.Button("返回",delegate { dialog.Close(); })); Modal(dialog.ShowDialog);
         }
-        void RawDraft(Dictionary<string,object> d) { var row=Data.Object(d,"original"); string path=Data.Text(row,"path",""); var dialog=new Dialog(Manager,"已核对的原始文件",500,360); dialog.Body.Children.Add(UI.Text("仅保留原始字节，不能载入为表单。\n来源："+Data.Text(row,"source_name","")+"\n位置："+path+"\n"+Data.Text(row,"bytes","")+" 字节\nSHA-256："+Data.Text(row,"sha256",""))); dialog.Actions.Children.Add(UI.Button("定位文件以复制取回",delegate { try { Process.Start(new ProcessStartInfo("explorer.exe","/select,\""+path+"\"") { UseShellExecute=true }); } catch(Exception e) { Fail("文件定位未完成："+e.Message+"；原始副本仍保留。"); } })); dialog.ShowDialog(); }
+        void RawDraft(Dictionary<string,object> d) { var row=Data.Object(d,"original"); string path=Data.Text(row,"path",""); var dialog=new Dialog(Manager,"已核对的原始文件",500,360); dialog.Body.Children.Add(UI.Text("仅保留原始字节，不能载入为表单。\n来源："+Data.Text(row,"source_name","")+"\n位置："+path+"\n"+Data.Text(row,"bytes","")+" 字节\nSHA-256："+Data.Text(row,"sha256",""))); dialog.Actions.Children.Add(UI.Button("定位文件以复制取回",delegate { try { Process.Start(new ProcessStartInfo("explorer.exe","/select,\""+path+"\"") { UseShellExecute=true }); } catch(Exception e) { Fail("文件定位未完成："+e.Message+"；原始副本仍保留。"); } })); Modal(dialog.ShowDialog); }
         void RecoverSettings(Dictionary<string,object> d) {
             Settings.FlushEdit(); var dialog=new Dialog(Manager,"核对找回的设置",500,520); dialog.Body.Children.Add(UI.Text(Data.Text(d,"text","载入后仍需另行保存。"))); var selections=new Dictionary<string,ComboBox>(); foreach(object item in Data.Array(d,"rows")) { var row=(Dictionary<string,object>)item; string key=Data.Text(row,"key",""); var combo=UI.Combo(Data.Text(row,"label",key),"保留当前值","找回草稿值"); if(Data.Flag(row,"original_available")) combo.Items.Add("恢复原保存值"); combo.SelectedIndex=Data.Flag(row,"conflict") ? 0 : 1; selections[key]=combo; dialog.Body.Children.Add(UI.Field(Data.Text(row,"label",key)+(Data.Flag(row,"conflict") ? " · 需要核对" : ""),combo,"原保存值："+Data.Text(row,"original","")+"\n当前保存值："+Data.Text(row,"current","")+"\n找回的原始输入："+Data.Text(row,"draft",""))); }
-            dialog.Actions.Children.Add(UI.Button("按选择载入（尚未保存）",delegate { dialog.Choose("restore"); },true)); dialog.Actions.Children.Add(UI.Button("取消",delegate { dialog.Choose("cancel"); })); dialog.ShowDialog(); var choices=new Dictionary<string,object>(); foreach(var pair in selections) choices[pair.Key]=pair.Value.SelectedIndex==1 ? "draft" : pair.Value.SelectedIndex==2 ? "original" : "current"; Send("settings_recovery_decision","surface","settings","decision",dialog.Decision,"choices",choices);
+            dialog.Actions.Children.Add(UI.Button("按选择载入（尚未保存）",delegate { dialog.Choose("restore"); },true)); dialog.Actions.Children.Add(UI.Button("取消",delegate { dialog.Choose("cancel"); })); Modal(dialog.ShowDialog); var choices=new Dictionary<string,object>(); foreach(var pair in selections) choices[pair.Key]=pair.Value.SelectedIndex==1 ? "draft" : pair.Value.SelectedIndex==2 ? "original" : "current"; Send("settings_recovery_decision","surface","settings","decision",dialog.Decision,"choices",choices);
         }
         void Shutdown() { if(stopping) return; stopping=true; timer.Stop(); CloseExitDialog(); if(activeName!=null) activeName.CloseSilently(); foreach(Window window in new List<Window>(Windows())) if(window!=Manager) window.Close(); Manager.CloseForShutdown(); outgoing.CompleteAdding(); Application.Current.Shutdown(); }
         IEnumerable<Window> Windows() { foreach(Window window in Application.Current.Windows) yield return window; }
@@ -232,7 +314,7 @@ namespace Denghuo.Native {
         [STAThread] static void Main(string[] args) {
             if(args.Length==3 && args[0]=="--choose-directory" && (args[1]=="save" || args[1]=="backup") && args[2].Length<=1000) {
                 new Thread(new ThreadStart(delegate { try { Console.OpenStandardInput().ReadByte(); } catch {} Environment.Exit(0); })) { IsBackground=true }.Start(); Forms.Application.EnableVisualStyles(); object result;
-                try { using(var picker=new Forms.FolderBrowserDialog { Description=args[1]=="save" ? "选择包含 game1、game2 等文件夹的存档目录；选定后仍需保存设置" : "选择已有本地备份文件夹；选定后仍需预览并确认",ShowNewFolderButton=false }) { if(Directory.Exists(args[2])) picker.SelectedPath=args[2]; bool accepted=picker.ShowDialog()==Forms.DialogResult.OK; result=Data.Map("cancelled",!accepted,"path",accepted ? picker.SelectedPath : ""); } } catch(Exception e) { result=Data.Map("error",e.Message); }
+                try { using(var picker=new Forms.FolderBrowserDialog { Description=args[1]=="save" ? "选择包含 game1、game2 等文件夹的存档目录；选定后仍需保存设置" : "选择已有本地备份文件夹；选定后仍需预览并确认",ShowNewFolderButton=false }) { if(Directory.Exists(args[2])) picker.SelectedPath=args[2]; bool accepted=Helper.Modal(picker.ShowDialog)==Forms.DialogResult.OK; result=Data.Map("cancelled",!accepted,"path",accepted ? picker.SelectedPath : ""); } } catch(Exception e) { result=Data.Map("error",e.Message); }
                 using(var output=new StreamWriter(Console.OpenStandardOutput(),new UTF8Encoding(false))) output.WriteLine(new JavaScriptSerializer().Serialize(result)); return;
             }
             if(args.Length!=1 || args[0].Length!=32) return;

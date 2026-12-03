@@ -135,17 +135,7 @@ class PlayDisplay:
         self.state = self.preferences.values
         self.applied_revision = self.preferences.generation
         self.worker = ReferenceWorker(manager.session)
-        created = []
-        try:
-            for attr, title in (('status', '游玩状态'), ('notice', '存档提示'), ('peek', '游戏速查')):
-                card = FloatingCard(manager.root, self.native, '灯火 · ' + title)
-                setattr(self, attr, card)
-                created.append(card)
-        except (OSError, tk.TclError):
-            self.worker.stop.set()
-            for card in created:
-                card.destroy()
-            raise
+        self.status = self.notice = self.peek = None
         self.notices = SnapshotNotices()
         self.lookup = None
         self.snap = None
@@ -157,12 +147,27 @@ class PlayDisplay:
         self.editing, self.drag = False, None
         self.timer = None
         self.closed = False
+        self.timer = self.manager.root.after(200, self.poll)
+
+    def ensure_cards(self):
+        if self.status is not None:
+            return
+        created = []
+        try:
+            for attr, title in (('status', '游玩状态'), ('notice', '存档提示'), ('peek', '游戏速查')):
+                card = FloatingCard(self.manager.root, self.native, '灯火 · ' + title)
+                setattr(self, attr, card)
+                created.append(card)
+        except (OSError, tk.TclError):
+            for card in created:
+                card.destroy()
+            self.status = self.notice = self.peek = None
+            raise
         for widget in (self.status.window, *self.status.labels):
             widget.bind('<ButtonPress-1>', self.drag_start)
             widget.bind('<B1-Motion>', self.drag_move)
             widget.bind('<ButtonRelease-1>', self.drag_end)
             widget.bind('<Double-Button-1>', lambda _: self.lock_layout())
-        self.timer = self.manager.root.after(200, self.poll)
 
     def pixels(self, value):
         return round(value * self.manager.ui_scale * self.state['font_scale'])
@@ -220,7 +225,8 @@ class PlayDisplay:
 
     def open_lookup(self):
         self.peek_open = False
-        self.peek.hide()
+        if self.peek is not None:
+            self.peek.hide()
         if self.lookup is None:
             self.lookup = NumericLookup(self)
         self.lookup.show()
@@ -267,7 +273,8 @@ class PlayDisplay:
 
     def hide(self):
         for card in (self.status, self.notice, self.peek):
-            card.hide()
+            if card is not None:
+                card.hide()
 
     def poll(self):
         self.timer = None
@@ -338,6 +345,7 @@ class PlayDisplay:
     def draw(self):
         if not self.snap or not self.game:
             return
+        self.ensure_cards()
         rect = self.game['rect']
         scale = self.manager.ui_scale * self.state['font_scale']
         gap = round(7 * scale)
@@ -427,4 +435,5 @@ class PlayDisplay:
         if self.lookup:
             self.lookup.destroy()
         for card in (self.status, self.notice, self.peek):
-            card.destroy()
+            if card is not None:
+                card.destroy()

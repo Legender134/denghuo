@@ -22,6 +22,8 @@ class Root:
         key = len(self.jobs)+1
         self.jobs[key] = callback
         return key
+    def winfo_viewable(self):
+        return False
     def after_cancel(self, key):
         self.jobs.pop(key, None)
 
@@ -32,6 +34,7 @@ class Host:
         self.closed, self.visibility = False, {}
     def command(self, action, **payload):
         self.commands.append((action, copy.deepcopy(payload)))
+        return True
     def is_foreground(self, *_):
         return False
 
@@ -47,8 +50,18 @@ class Worker:
 
 class ControllerFixture(unittest.TestCase):
     def setUp(self):
-        self.directory = Path(tempfile.mkdtemp(prefix='lamp-native-controller-'))
+        temporary = tempfile.TemporaryDirectory(prefix='lamp-native-controller-')
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
         self.session = Session(self.directory/'settings.json')
+        def drain_session(session=self.session):
+            session.exit_coordinator.wait_finalize(5)
+            session.exit_coordinator.flush_checkpoints(5)
+            for attr in ('_shutdown_thread', '_shutdown_receipt_thread'):
+                thread = getattr(session, attr, None)
+                if thread is not None and thread.is_alive():
+                    thread.join(5)
+        self.addCleanup(drain_session)
         self.session.update_settings({'save_root': str(self.directory), 'always_on_top': False})
         self.session.update_manual({'hp': 4, 'ht': 30, 'level': 5})
         self.host, self.worker = Host(), Worker()
@@ -1219,6 +1232,14 @@ class SettingsControllerTests(ControllerFixture):
         self.session.play_preferences.update({'anchor': 'bottom_right', 'offset_y': 222,
             'bindings': {'capture': 'Ctrl+Alt+X'}}, expected_generation=0)
         self.session = Session(self.directory/'settings.json')
+        def drain_session(session=self.session):
+            session.exit_coordinator.wait_finalize(5)
+            session.exit_coordinator.flush_checkpoints(5)
+            for attr in ('_shutdown_thread', '_shutdown_receipt_thread'):
+                thread = getattr(session, attr, None)
+                if thread is not None and thread.is_alive():
+                    thread.join(5)
+        self.addCleanup(drain_session)
         self.manager.session = self.session
         self.owner.preferences = self.session.play_preferences
         settings = self.manager.play_settings = PlaySettings(self.manager)
